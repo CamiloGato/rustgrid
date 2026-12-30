@@ -90,8 +90,10 @@ never in UI code) and **small install size is a hard requirement**.
   docs-only runs `release.yml`, which tests, builds and publishes `<workspace version>-fork.<run
   number>` as the latest release. `develop` integrates the feature branches and publishes nothing:
   `ci.yml` checks it and every pull request. Merge it into `main` with a merge commit (a squash
-  loses the release notes). A manual `release.yml` run on `develop` only builds the archives. The app updates only from there (`update.rs`), never from the
-  original project. The number is written on the runners only (`tools/release/set-version.mjs`).
+  loses the release notes). A manual `release.yml` run on `develop` only builds the archives.
+  The app updates only from there (`update.rs`), never from the original project. The number is
+  written on the runners only (`tools/release/set-version.mjs`). `upstream.yml` keeps an issue with
+  the original project's changes that `develop` lacks; merge them with `--no-ff`, never rebase.
 - **Never bump the workspace version, tag or publish by hand**: it follows the original project and
   changes only when its releases are merged. It must keep growing, or installed copies stop seeing
   updates. `changelog.rs` fails unless `CHANGELOG.md` and `CHANGELOG_zh.md` document it.
