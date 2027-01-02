@@ -1265,3 +1265,61 @@ async fn live_mariadb_sequences_round_trip() {
         .await;
     connection.close().await.expect("close");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live MySQL server (set RUSTGRID_MYSQL_PASSWORD)"]
+async fn cancelled_query_stops_and_pool_remains_usable() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let connection: Arc<dyn rustgrid_core::Connection> = Arc::from(
+        rustgrid_mysql::MysqlDriver::new()
+            .connect(&config())
+            .await
+            .unwrap(),
+    );
+    let observer = rustgrid_mysql::MysqlDriver::new()
+        .connect(&config())
+        .await
+        .unwrap();
+    let marker = format!("rustgrid_cancel_{}", std::process::id());
+    let task = {
+        let connection = connection.clone();
+        let sql = format!("SELECT SLEEP(60) /* {marker} */");
+        tokio::spawn(async move { connection.execute_query_many(None, &sql).await })
+    };
+    async fn count(connection: &dyn rustgrid_core::Connection, marker: &str) -> i64 {
+        let sql = format!(
+            "SELECT count(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE '%{marker}%' AND INFO NOT LIKE '%PROCESSLIST%'"
+        );
+        connection.execute_query(None, &sql).await.unwrap().rows[0][0]
+            .as_edit_value()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while count(observer.as_ref(), &marker).await != 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("query starts");
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while count(observer.as_ref(), &marker).await != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("query stops");
+    assert_eq!(
+        connection
+            .execute_query(None, "SELECT 1")
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+}

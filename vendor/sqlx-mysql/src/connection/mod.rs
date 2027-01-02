@@ -70,6 +70,11 @@ impl MySqlConnection {
         &self.inner.stream.server_version_string
     }
 
+    /// The connection's id from the server's greeting, as used by `KILL`.
+    pub fn connection_id(&self) -> u32 {
+        self.inner.stream.connection_id
+    }
+
     /// Whether the server rejected the optional session settings sent right after login (the
     /// SQL mode and time zone) with a server-side error. Such a server may not support what those
     /// settings assume — OceanBase 3.x, for one, also refuses server-side prepares — so a driver

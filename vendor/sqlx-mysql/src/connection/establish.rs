@@ -108,6 +108,7 @@ impl<'a> DoHandshake<'a> {
             server_version_patch,
         );
         stream.server_version_string = server_version_string;
+        stream.connection_id = handshake.connection_id;
 
         // Servers older than MySQL 5.5 send only the lower 16 capability bits in their greeting
         // (the upper ones are reserved zeros) although every 4.1+ server supports multiple
