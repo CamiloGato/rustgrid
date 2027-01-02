@@ -110,6 +110,13 @@ pub trait ServerPrograms: Send + Sync {
     fn linux_program(&self, arch: String) -> Option<Vec<u8>>;
 }
 
+/// Told how far the installation of the server program is. Called from a background thread.
+#[uniffi::export(with_foreign)]
+pub trait InstallProgress: Send + Sync {
+    /// `sent` of `total` bytes are on the host. Never called when the program is already installed.
+    fn uploaded(&self, sent: u64, total: u64);
+}
+
 /// The engines `rustgrid-server` can open.
 #[uniffi::export]
 pub fn engines() -> Vec<Engine> {
@@ -149,7 +156,9 @@ impl Session {
         ssh: SshHost,
         profile: DatabaseProfile,
         programs: Arc<dyn ServerPrograms>,
+        progress: Arc<dyn InstallProgress>,
     ) -> Result<Arc<Self>, MobileError> {
+        let _ = progress;
         let inner = session::Inner::connect(data_dir, ssh, profile, programs).await?;
         Ok(Arc::new(Self { inner }))
     }

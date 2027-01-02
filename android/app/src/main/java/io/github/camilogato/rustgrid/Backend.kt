@@ -27,7 +27,9 @@ class NativeBackend(private val context: Context) : Backend {
                 context.assets.open("servers/rustgrid-server-linux-$arch").use { it.readBytes() }
             } catch (_: Exception) { null }
         }
-        val session = Session.connect(dataDir, ssh, profile, programs)
+        val session = Session.connect(dataDir, ssh, profile, programs, object : InstallProgress {
+            override fun uploaded(sent: ULong, total: ULong) = Unit
+        })
         return object : DbSession {
             override suspend fun databases() = session.databases()
             override suspend fun tables(database: String) = session.tables(database)
