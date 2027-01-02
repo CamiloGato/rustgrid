@@ -162,6 +162,22 @@ pub(crate) struct SqlEditor {
     pending_replace: bool,
 }
 
+fn byte_position(text: &str, byte_offset: usize) -> gpui_kit::component::input::Position {
+    let offset = byte_offset.min(text.len());
+    let mut boundary = offset;
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let before = &text[..boundary];
+    let row = before.bytes().filter(|byte| *byte == b'\n').count();
+    let column = before
+        .rsplit_once('\n')
+        .map_or(before, |(_, tail)| tail)
+        .chars()
+        .count();
+    gpui_kit::component::input::Position::new(row as u32, column as u32)
+}
+
 impl SqlEditor {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let _ = cx;
@@ -195,6 +211,18 @@ impl SqlEditor {
 
     pub(crate) fn options(mut self, options: SqlEditorOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn font_for_test(&self) -> (SharedString, f32) {
+        (self.options.font_family.clone(), self.options.font_size)
+    }
+
+    /// Set the SQL dialect used for syntax highlighting and statement splitting.
+    pub(crate) fn dialect(mut self, dialect: DriverDialect) -> Self {
+        self.dialect = dialect;
+        self.mysql = dialect == DriverDialect::Mysql;
         self
     }
 
@@ -276,6 +304,10 @@ impl SqlEditor {
 
     /// Share the completion scope with the provider, so [`SqlEditor::set_scope`] can re-scope it.
     pub(crate) fn scope(mut self, scope: Arc<RwLock<CompletionScope>>) -> Self {
+        if let Ok(guard) = scope.read() {
+            self.dialect = guard.dialect;
+            self.mysql = guard.dialect == DriverDialect::Mysql;
+        }
         self.scope = Some(scope);
         self
     }
@@ -309,7 +341,7 @@ impl SqlEditor {
         if dialect_changed {
             self.dialect = dialect;
         }
-        if mysql != self.mysql || language_changed {
+        if mysql != self.mysql || dialect_changed || language_changed {
             self.mysql = mysql;
             self.refresh_highlights(cx);
         }
@@ -493,6 +525,48 @@ impl SqlEditor {
         cx.notify();
     }
 
+    /// Replace parser diagnostics while preserving the editor's own diagnostic popover and
+    /// squiggle rendering. Ranges are byte offsets in the same text snapshot.
+    pub(crate) fn set_diagnostics(
+        &mut self,
+        diagnostics: &[crate::app::sql_diagnostics::SqlDiagnostic],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &self.state else { return };
+        let text = self.text.clone();
+        state.update(cx, |state, cx| {
+            if let Some(set) = state.diagnostics_mut() {
+                set.clear();
+                for diagnostic in diagnostics {
+                    let start = byte_position(&text, diagnostic.range.start);
+                    let end = byte_position(&text, diagnostic.range.end);
+                    let (severity, message) = match diagnostic.severity {
+                        crate::app::sql_diagnostics::Severity::Error => (
+                            lsp_types::DiagnosticSeverity::ERROR,
+                            format!("{}: {}", t!("query.diagnostic.syntax"), diagnostic.message),
+                        ),
+                        crate::app::sql_diagnostics::Severity::Warning => (
+                            lsp_types::DiagnosticSeverity::WARNING,
+                            diagnostic.message.clone(),
+                        ),
+                    };
+                    set.push(lsp_types::Diagnostic {
+                        range: lsp_types::Range::new(start, end),
+                        severity: Some(severity),
+                        code: None,
+                        code_description: None,
+                        source: Some("RustGrid SQL".into()),
+                        message,
+                        related_information: None,
+                        tags: None,
+                        data: None,
+                    });
+                }
+            }
+            cx.notify();
+        });
+    }
+
     /// Recompute the gutter run-button rows from the current text and dialect.
     fn refresh_run_rows(&mut self, cx: &mut Context<Self>) {
         if !self.run_buttons {
@@ -659,7 +733,7 @@ impl SqlEditor {
                 })
                 .collect()
         } else {
-            crate::app::sql_lex::tokens(&text, self.mysql)
+            crate::app::sql_lex::tokens(&text, self.dialect)
                 .into_iter()
                 .filter_map(|(range, kind)| {
                     let style = match kind {
@@ -681,6 +755,15 @@ impl SqlEditor {
             return;
         };
         let text = state.read(cx).value().to_string();
+        let accepted = (self.options.language.as_ref() == "sql")
+            .then(|| {
+                let caret = state.read(cx).cursor();
+                crate::app::sql_snippets::accepted(&self.text, &text, caret, self.dialect)
+            })
+            .flatten();
+        if let Some(part) = accepted {
+            state.update(cx, |state, cx| state.set_selected_range(part, cx));
+        }
         self.text = text.clone();
         self.refresh_highlights(cx);
         self.refresh_run_rows(cx);
@@ -1093,11 +1176,14 @@ mod tests {
             selected.contains("CREATE TABLE"),
             "a drag over the preview should select the script, selected {selected:?}"
         );
-        cx.simulate_keystrokes("ctrl-c");
+        cx.simulate_keystrokes("secondary-c");
         let copied = cx
             .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
             .unwrap_or_default();
-        assert_eq!(copied, selected, "Ctrl+C should copy the selected script");
+        assert_eq!(
+            copied, selected,
+            "Ctrl/Cmd+C should copy the selected script"
+        );
     }
 
     /// Issue #152: double-clicking Chinese text in the SQL editor must select the whole run of
@@ -1321,6 +1407,110 @@ mod tests {
             let editor = editor.read(cx);
             assert_eq!(editor.live_text(cx), "SELECT * FROM orders WHERE order_no");
         });
+    }
+
+    #[gpui_kit::test]
+    fn snippets_select_their_first_part_and_undo_in_one_step(cx: &mut TestAppContext) {
+        use crate::app::sql_completion::{
+            CompletionCatalog, CompletionSource, SqlCompletionProvider,
+        };
+        use crate::app::sql_snippets::{SnippetLanguage, snippets};
+
+        cx.update(gpui_kit::init);
+        let dialect = DriverDialect::SqlServer;
+        let source = CompletionSource::new(Arc::new(RwLock::new(CompletionCatalog::default())))
+            .with_scope(None, None, None, false, dialect, false);
+        let provider: Rc<dyn gpui_kit::component::input::CompletionProvider> =
+            Rc::new(SqlCompletionProvider::new(source));
+        let harness = cx.update(|cx| {
+            cx.new(|cx| QueryPageHarness {
+                editor: cx.new(|cx| {
+                    let mut editor = SqlEditor::new(cx)
+                        .options(SqlEditorOptions {
+                            language: "sql".into(),
+                            line_number: false,
+                            ..Default::default()
+                        })
+                        .provider(provider);
+                    editor.set_scope(None, None, None, false, dialect, false, false, cx);
+                    editor
+                }),
+                result_panel: false,
+            })
+        });
+        let (handle, harness) =
+            crate::app::open_test_window(cx, size(px(800.0), px(600.0)), harness);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let editor = cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let editor = harness.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_text("SELECT 1;\n", cx);
+                assert!(editor.focus(window, cx));
+            });
+            let _ = window.draw(cx);
+            let inner = editor.read(cx).state.clone().expect("editor state");
+            inner.update(cx, |state, cx| state.set_selected_range(10..10, cx));
+            editor
+        });
+
+        // Accepted from the completion popup.
+        cx.simulate_input("selw");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let editor = editor.read(cx);
+            let text = editor.live_text(cx);
+            assert_eq!(
+                text,
+                "SELECT 1;\nSELECT column_name\nFROM schema_name.table_name\nWHERE column_name = value;"
+            );
+            let (start, end) = editor.selected_range(cx);
+            assert_eq!(&text[start..end], "schema_name.table_name");
+        });
+
+        // Chosen from the toolbar menu, over a selection.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_text("SELECT 1;\nXX", cx);
+                editor.flush(window, cx);
+                let inner = editor.state.clone().expect("editor state");
+                inner.update(cx, |state, cx| state.set_selected_range(10..12, cx));
+                let language = SnippetLanguage::Sql(dialect);
+                let first = snippets(language)[0];
+                editor.edit_lines(
+                    move |text, selection| Some(first.insertion(language, text, selection)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let editor = editor.read(cx);
+            let text = editor.live_text(cx);
+            assert_eq!(
+                text,
+                "SELECT 1;\nSELECT TOP (10) *\nFROM schema_name.table_name;"
+            );
+            let (start, end) = editor.selected_range(cx);
+            assert_eq!(&text[start..end], "schema_name.table_name");
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(editor.read(cx).live_text(cx), "SELECT 1;\nXX"));
     }
 
     #[gpui_kit::test]
@@ -1982,5 +2172,35 @@ mod tests {
             (height - 464.0).abs() < 2.0,
             "the script area should take the panel's remaining height, measured {height}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn scope_and_dialect_initialize_mysql_highlighting_before_first_render(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let scope = Arc::new(RwLock::new(CompletionScope {
+            dialect: DriverDialect::Mysql,
+            ..Default::default()
+        }));
+        let scoped = cx.update(|cx| cx.new(|cx| SqlEditor::new(cx).scope(scope)));
+        scoped.read_with(cx, |editor, _| {
+            assert_eq!(editor.dialect, DriverDialect::Mysql);
+            assert!(editor.mysql);
+        });
+
+        let mysql_preview =
+            cx.update(|cx| cx.new(|cx| SqlEditor::new(cx).dialect(DriverDialect::Mysql)));
+        mysql_preview.read_with(cx, |editor, _| {
+            assert_eq!(editor.dialect, DriverDialect::Mysql);
+            assert!(editor.mysql);
+        });
+
+        let mssql_preview =
+            cx.update(|cx| cx.new(|cx| SqlEditor::new(cx).dialect(DriverDialect::SqlServer)));
+        mssql_preview.read_with(cx, |editor, _| {
+            assert_eq!(editor.dialect, DriverDialect::SqlServer);
+            assert!(!editor.mysql);
+        });
     }
 }

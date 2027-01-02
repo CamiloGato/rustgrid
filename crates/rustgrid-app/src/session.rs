@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::ScrollHandle;
+use gpui::{ScrollHandle, point, px};
 use rustgrid_core::{
     CellValue, ColumnInfo, Connection, ConnectionProfile, DriverDialect, FilterCondition,
     FilterConjunction, FilterNode, FilterOperator, QueryResult, RoutineDetails, RoutineInfo,
     RoutineKind, SequenceInfo, SortColumn, TableInfo, TableStatus, ViewDetails, is_numeric_literal,
     is_numeric_type,
 };
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub enum Loadable<T> {
@@ -672,6 +673,8 @@ pub struct BatchTarget {
     pub active_result: usize,
     /// Statements skipped because of the single-run statement limit.
     pub skipped: usize,
+    /// The query row limit the last run reached (0: no result set was capped).
+    pub row_limit_hit: u32,
 }
 
 /// The state of one connection in a group query run.
@@ -708,6 +711,7 @@ impl BatchTarget {
             results: Vec::new(),
             active_result: 0,
             skipped: 0,
+            row_limit_hit: 0,
         }
     }
 
@@ -761,14 +765,120 @@ impl BatchQuery {
     }
 }
 
+/// One completion row shown above the command-line prompt.
+#[derive(Clone)]
+pub struct CliCompletionItem {
+    pub label: String,
+    pub detail: String,
+}
+
+/// The completion popup state of a command-line tab.
+#[derive(Clone)]
+pub struct CliCompletionState {
+    /// Byte offset where the identifier fragment being completed starts.
+    pub prefix_start: usize,
+    pub items: Vec<CliCompletionItem>,
+    pub selected: usize,
+}
+
+impl CliCompletionState {
+    /// Move the highlighted candidate, wrapping at both ends.
+    pub fn step(&mut self, down: bool) {
+        if self.items.is_empty() {
+            return;
+        }
+        let len = self.items.len();
+        self.selected = if down {
+            (self.selected + 1) % len
+        } else {
+            (self.selected + len - 1) % len
+        };
+    }
+
+    /// Replace the typed identifier fragment with the selected candidate.
+    pub fn accept_text(&self, text: &str, index: Option<usize>) -> Option<String> {
+        let selected = index
+            .unwrap_or(self.selected)
+            .min(self.items.len().saturating_sub(1));
+        let item = self.items.get(selected)?;
+        let start = if self.prefix_start <= text.len() && text.is_char_boundary(self.prefix_start) {
+            self.prefix_start
+        } else {
+            text.len()
+        };
+        Some(format!("{}{}", &text[..start], item.label))
+    }
+}
+
+/// The terminal state of an open command-line tab.
+pub struct CliTabState {
+    /// Output/echo lines shown above the live prompt.
+    pub lines: Vec<String>,
+    pub scroll: ScrollHandle,
+    /// Horizontal scrolling for the wide result output (kept separate so the prompt stays put).
+    pub output_scroll: ScrollHandle,
+    pub running: bool,
+    pub history: Vec<String>,
+    pub history_index: Option<usize>,
+    /// Current completion suggestions for the text at the prompt, if any.
+    pub completion: Option<CliCompletionState>,
+    /// Vertical scroll state of the completion popup list.
+    pub completion_scroll: ScrollHandle,
+    /// Widest output line in terminal columns, cached so scrolling does not rescan the scrollback.
+    pub max_line_width: usize,
+    /// Whether the viewport follows the end of the scrollback. Cleared when the user scrolls away;
+    /// set again by programmatic scroll-to-bottom actions (submit, result, completion, Enter).
+    pub follow_bottom: bool,
+}
+
+impl CliTabState {
+    pub fn new(initial_lines: Vec<String>) -> Self {
+        let max_line_width = initial_lines
+            .iter()
+            .map(|line| UnicodeWidthStr::width(line.as_str()))
+            .max()
+            .unwrap_or(0);
+        Self {
+            lines: initial_lines,
+            scroll: ScrollHandle::new(),
+            output_scroll: ScrollHandle::new(),
+            running: false,
+            history: Vec::new(),
+            history_index: None,
+            completion: None,
+            completion_scroll: ScrollHandle::new(),
+            max_line_width,
+            follow_bottom: true,
+        }
+    }
+
+    /// Append output lines and keep the cached widest-line measurement in sync.
+    pub fn push_lines(&mut self, new_lines: impl IntoIterator<Item = String>) {
+        for line in new_lines {
+            self.max_line_width = self
+                .max_line_width
+                .max(UnicodeWidthStr::width(line.as_str()));
+            self.lines.push(line);
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.follow_bottom = true;
+        self.scroll.scroll_to_bottom();
+    }
+
+    pub fn reset_output_scroll(&mut self) {
+        self.output_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+}
+
 /// An open SQL editor tab. `sql` is the editable document; `caret` and `anchor` are byte
 /// offsets into it, so they can be matched against `TextLayout` indices directly.
 pub struct QueryTab {
     pub id: u64,
     /// The saved query name, once this tab was saved to (or opened from) the saved-query list.
     pub name: Option<String>,
-    /// The `.sql` file this tab is bound to, once it was saved (or opened from the list). While this
-    /// is set, Save overwrites the file in place instead of asking for a name and location again.
+    /// The `.sql` file this tab is bound to. Internal queries save in place; external files prompt.
     pub saved_path: Option<std::path::PathBuf>,
     pub connection_index: Option<usize>,
     pub database: Option<String>,
@@ -786,6 +896,8 @@ pub struct QueryTab {
     /// Bumped on every run and on stop. A late result whose generation no longer matches the
     /// tab's is discarded, so "Stop" is not silently overwritten by the query finishing.
     pub run_generation: u64,
+    /// Invalidates debounced local diagnostics when text or the editor scope changes.
+    pub diagnostic_generation: u64,
     /// One entry per statement the last run executed, in order. A lightweight summary (not the
     /// rows), so the 信息 tab can report each statement without duplicating the grid's data.
     pub results: Vec<QueryResultSummary>,
@@ -809,6 +921,9 @@ pub struct QueryTab {
     pub format_undo: Option<(String, String)>,
     /// Statements the last run skipped because of the statement limit (the 信息 tab says so).
     pub skipped_statements: usize,
+    /// The query row limit the last run reached (0: no result set was capped; the 信息 tab says so
+    /// when non-zero).
+    pub row_limit_hit: u32,
     /// Set by Stop: the running script runs no further statement.
     pub run_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The id of the grid in `AppView::grids` that shows this tab's active result set, if any.
@@ -822,6 +937,8 @@ pub struct QueryTab {
     /// `Some` when this tab runs on every connection of a connection-tree group (one result page
     /// per connection) instead of on a single connection.
     pub batch: Option<BatchQuery>,
+    /// `Some` when this tab is an interactive command-line session instead of a SQL editor.
+    pub cli: Option<CliTabState>,
 }
 
 impl QueryTab {
@@ -840,6 +957,7 @@ impl QueryTab {
             selecting: false,
             running: false,
             run_generation: 0,
+            diagnostic_generation: 0,
             results: Vec::new(),
             result_grids: Vec::new(),
             active_result: 0,
@@ -850,12 +968,14 @@ impl QueryTab {
             run_started: None,
             run_cancel: None,
             skipped_statements: 0,
+            row_limit_hit: 0,
             format_undo: None,
             grid_id: None,
             routine: None,
             view: None,
             sequence: None,
             batch: None,
+            cli: None,
         }
     }
 
@@ -910,6 +1030,8 @@ pub struct QueryResultPlan {
     pub editable: bool,
     /// The database the grid's edits should target (the statement's schema, else the query's).
     pub database: String,
+    /// Toolbar-selected schema used when rerunning the query result.
+    pub schema: Option<String>,
     /// The single table inferred from the statement, empty when it is not editable.
     pub table: String,
 }
@@ -1226,6 +1348,8 @@ pub struct GridState {
     /// columns are not a table's (a query result), so no field layout is applied to it.
     pub connection_id: String,
     pub database: String,
+    /// Schema selected for a query-result grid; used to rerun it and refresh catalog metadata.
+    pub schema: Option<String>,
     pub table: String,
     pub is_view: bool,
     /// The key-value object's overview (type / TTL / memory), when this grid shows a key. `None`

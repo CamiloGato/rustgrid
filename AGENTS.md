@@ -21,6 +21,7 @@ never in UI code) and **small install size is a hard requirement**.
   scripts). **No sqlx / GPUI / OS deps.**
 - `crates/rustgrid-config` — OS config dir + migrations: `connections.json`, `settings.json`,
   `queries.json`, `backups.json`, `transfers.json`, `databases.json`, `session.json`,
+  `workspaces.json` (versioned workspace registry),
   `data-dir.json`, encrypted `secrets.json` + `secret.key` (XChaCha20-Poly1305 keyed by profile
   id; passwords never in profile). `transfer.rs` imports/exports connections (`.rgc` with groups,
   Navicat `.ncx`, DBX `.json`, DataGrip clipboard/`dataSources.xml`). `RUSTGRID_CONFIG_DIR`
@@ -34,12 +35,23 @@ never in UI code) and **small install size is a hard requirement**.
   `rustgrid-clickhouse` (HTTP client), `rustgrid-redis` (redis-rs, RESP2), `rustgrid-mongodb`
   (official driver), `rustgrid-odbc` (default app feature `driver-odbc`, runtime ODBC manager),
   `rustgrid-tunnel` (shared SSH/SOCKS5/HTTP used by network drivers).
+- Application MCP (`docs/mcp.md`, `app/mcp/`): `rustgrid-server bridge`/`mcp` carry framed requests
+  over a private Unix socket; the app serves them with rmcp. Resolve connections only through
+  `agent_connection` (per-connection `allow_ai_agents`), run SQL only through `start_agent_run` (it
+  uses `run_query`), and answer approvals by run id. `access.rs` errs toward asking: extend its
+  function list, never its trust in the parser. One SSH bridge per host account
+  (`bridge.rs`); its agents only see connections of that host (`agent_may_use`). A new bridge takes
+  the socket over; the replaced one does not reconnect. `read_frame` is not cancel safe.
+- `rustgrid-remote` + `rustgrid-server` — run a connection's driver on a Linux host over SSH
+  (`docs/remote-ssh.md`): protocol, `Connection` proxy, server loop; the headless binary is a
+  static musl build without ODBC.
 - `vendor/*` — patched crates via `[patch.crates-io]`: `sqlx-mysql` (middleware fixes: no
   `CLIENT_DEPRECATE_EOF`, `select_database`, `server_version_string`), `libsqlite3-sys`
   (SQLCipher + libtomcrypt, no OpenSSL/Perl), `oracledb`/`tiberius` (rustls `ring`, no aws-lc),
   `image`/`moxcms` (drop unused codecs, stub colour stack), `mongodb` 3.10.2 (MongoDB 3.6 floor +
-  pre-4.4 SCRAM round). Each has `RUSTGRID_PATCHES.md`; don't unpatch casually or edit
-  `~/.cargo/registry`.
+  pre-4.4 SCRAM round), `gpui-component` (completion rows/icons/tooltips, content-fitted resizable
+  popup) and `gpui-base` (CJK word boundaries for double-click). Each has
+  `RUSTGRID_PATCHES.md`; don't unpatch casually or edit `~/.cargo/registry`.
 - `crates/rustgrid-app` — binary `RustGrid`. `src/app/` splits views by feature; new view code
   goes in its submodule, **not** `src/app/mod.rs` (`AppView` state, `Render`, tests).
   `src/app/ui/` owns shared chrome + gpui-kit wrappers. Child `Entity` views use
@@ -75,15 +87,22 @@ never in UI code) and **small install size is a hard requirement**.
   (`rustgrid-odbc/tests/live_dameng*`): `RUSTGRID_DAMENG_*` + `DM_HOME`; MySQL-compatible:
   `RUSTGRID_OCEANBASE_*`, `RUSTGRID_STARROCKS_*`, `RUSTGRID_UDAL_*` (see test files). The
   `*_PASSWORD` variable is the trigger; host/port/user/database defaults live in each test.
-- **Never bump the workspace version yourself** (only when the maintainer asks; don't tag,
-  re-tag, delete releases, or publish). A bump must add that version's section to **both**
-  `CHANGELOG.md` and `CHANGELOG_zh.md` in the same commit: the release workflow fails without
-  both, and `rustgrid-app/src/app/changelog.rs` fails unless both document `CARGO_PKG_VERSION`.
-  Entries: one short user-visible line per change, no file names/implementation detail (release
-  notes link to these files). `CHANGELOG.md` must be English throughout (CJK fails a test; quote
-  UI labels as in `locales/en.yml`), `CHANGELOG_zh.md` Chinese, `CHANGELOG_ru.md` Russian
-  (`CHANGELOG_<locale>.md`; app falls back to English when missing/lagging). Tag must equal
-  workspace version. 更新日志 (Options → About) shows the *newer* release's section, never this
+- GPUI UI tests must press Cmd/Ctrl shortcuts with `cx.simulate_keystrokes("secondary-c")` /
+  `"secondary-z"`, never `"ctrl-c"` — the kit binds them to Cmd on macOS and Ctrl elsewhere.
+- **This repository is a fork that publishes itself**: every merge into `main` that is not
+  docs-only runs `release.yml`, which tests, builds and publishes `<workspace version>-fork.<run
+  number>` as the latest release. `develop` integrates the feature branches and publishes nothing:
+  `ci.yml` checks it and every pull request. Merge it into `main` with a merge commit (a squash
+  loses the release notes). A manual `release.yml` run on `develop` only builds the archives.
+  The app updates only from there (`update.rs`), never from the original project. The number is
+  written on the runners only (`tools/release/set-version.mjs`). `upstream.yml` keeps an issue with
+  the original project's changes that `develop` lacks; merge them with `--no-ff`, never rebase.
+- **Never bump the workspace version, tag or publish by hand**: it follows the original project and
+  changes only when its releases are merged. It must keep growing, or installed copies stop seeing
+  updates. `changelog.rs` fails unless `CHANGELOG.md` and `CHANGELOG_zh.md` document it.
+  `CHANGELOG.md` must be English throughout (CJK fails a test). Release notes come from the
+  `feat`/`fix`/`perf` commit subjects since the previous release (`tools/release/release-notes.sh`), so
+  write those for users. 更新日志 (Options → About) shows the *newer* release's section, never this
   build's own, and hides the section while this build is newest.
 - Dependencies: don't reinvent the wheel; prefer mature, small crates. SQL work uses
   `sqlparser`/`sqlformat` (no custom lexer/formatter). Use gpui-kit components; genuinely
@@ -91,6 +110,12 @@ never in UI code) and **small install size is a hard requirement**.
   `lto`, `strip`, `opt-level = "z"`, `codegen-units = 1`, `panic = "abort"`; Windows/Linux UPX
   `--best` (not `--lzma`), macOS not UPX-packed; one TLS provider (`rustls` `ring`); enable only
   needed sqlx/redis/clickhouse features.
+
+## Commits
+
+- Link a commit to an issue by putting `#<number>` in the message with an explicit verb, e.g.
+  `git commit -m "Add user login validation. Related to #123"` — GitHub then shows the commit on
+  the issue timeline. Use a closing verb (`Fixes #123`) only when the commit closes the issue.
 
 ## Architecture & extensibility
 
@@ -107,6 +132,21 @@ never in UI code) and **small install size is a hard requirement**.
   their switches are on; options round-trip without migrating `connections.json`. ODBC keeps only
   the plain form (no TLS/tunnel/advanced). `Driver::default_username` seeds new forms
   (`root`/`postgres`/`sa`/empty).
+- **Connection strings** (`rustgrid_config::connection_string`, dialog in
+  `app/connection_string.rs`): parsing never touches the UI and reports what it did not apply in
+  `ignored`; errors must not repeat the pasted text (it holds a password). A new form switches to
+  the string's engine, a saved connection never does. ODBC keeps its own raw field.
+- **Remote server** (`ConnectionOptions::remote`): app code opens connections with
+  `rustgrid_remote::connect`, never `driver.connect` directly, or remote profiles would silently
+  run locally. A new `Connection` method (defaulted ones too) must be added to
+  `rustgrid-remote`'s `client.rs` and `server.rs` (`every_trait_method_is_forwarded` fails
+  otherwise) and its models need serde derives. Synchronous trait methods block the caller for a
+  round trip (5 s cap, cached until the next async call), so keep them pure and cheap. Lost links
+  fail running calls and the next async call reconnects; nothing is retried. The SSH secret is
+  `serde(skip)`: it lives in `secrets.json` under `<profile id>#ssh` and never reaches the server.
+  `rustgrid_tunnel::remote` drives the system `ssh` once per connection; its script must stay one
+  line without `'`, `\` or `!`. For `ssh -o`, the first value given wins. Server stdout carries only
+  protocol bytes. App and server versions must match exactly.
 - **Database filter** (`ConnectionOptions::visible_databases`, empty = all): 数据库 page has
   使用自定义数据库列表, search/仅看已选/全选/清空, manual 库名 box (unmatched entries badged
   未在服务端找到), `ConnectionForm::custom_databases` held in memory while off. Tree applies via
@@ -149,19 +189,29 @@ never in UI code) and **small install size is a hard requirement**.
   commits via `finish_type_edit`). All designer grids use
   `TableDesignView::render_grid_scaffold`: `uniform_list` has no wheel handler, so a capture
   canvas moves selection via `scroll_to_item`; never set scroll offsets directly
-  (`design_scroll_extent` from row count).
+  (`design_scroll_extent` from row count). The designer's 预览 / DDL / trigger SQL editors follow
+  the Options → 编辑器 SQL editor font; switching tables while the DDL tab is active loads the new
+  table's DDL directly.
 - **i18n**: all user-facing strings via `t!`; add new keys to **all six** locale files
   (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `ru`). `t!` returns `Cow` — `.to_string()` before gpui.
-- **Keymap**: every user-facing shortcut is a `keymap::Command` in `src/app/keymap.rs` (id in
-  `settings.json`, label, group, context, defaults) — never a bare `KeyBinding`. Contexts:
-  `PAGE_CONTEXT` (F5 `general.refresh_page`, deeper `grid.refresh` wins), `QUERY_EDITOR_CONTEXT`
-  (Ctrl/Cmd+S), `ROW_FORM_CONTEXT` (`form.save`), `TableDesigner`, `GridStatus`,
-  `QUERY_LIST_CONTEXT`. Every list page offers 刷新 in toolbar and context menu.
+- **Keymap**: rebindable user commands are `keymap::Command` entries in `src/app/keymap.rs` (id in
+  `settings.json`, label, group, context, defaults), never bare `KeyBinding`s. Fixed editing
+  mechanics that must not move (Tab/Up/Down in grid/designer cell editors, Tab accepting SQL/CLI
+  completions) are bare `KeyBinding`s installed in `AppView::new` (contexts like
+  `GRID_CELL_INPUT_CONTEXT`, `DESIGNER_CELL_INPUT_CONTEXT`, `QUERY_EDITOR_INPUT_CONTEXT`,
+  `CLI_INPUT_CONTEXT`). Command contexts: `PAGE_CONTEXT` (F5 `general.refresh_page`, deeper
+  `grid.refresh` wins), `QUERY_EDITOR_CONTEXT` (Ctrl/Cmd+S), `ROW_FORM_CONTEXT` (`form.save`),
+  `DESIGNER_CONTEXT` (`"TableDesigner"`), `GRID_STATUS_CONTEXT`, `QUERY_LIST_CONTEXT`,
+  `TREE_CONTEXT`, `GRID_CONTEXT`, `OBJECT_LIST_CONTEXT`. Every list page offers 刷新 in toolbar
+  and context menu.
 - **SQL text is lexed once** in `src/app/sql_lex.rs` (highlighting, comments `--`/`//`/`#` on
   MySQL, unclosed `/*` to end, DDL rewrite, MySQL script split with `DELIMITER`). Completion
   sets explicit `CompletionTextEdit::Edit` on every item anchored at
   `SqlCompletionContext::prefix_start..caret` (gpui otherwise replaces after the trigger
-  keystroke).
+  keystroke). Schema-aware SQL completion keeps object names schema-qualified; local parser
+  diagnostics are advisory, debounced, and never block execution. Unknown-object warnings require
+  a fully loaded schema/table catalog and never trigger their own database query.
+  Completion handles `FROM`/`JOIN` and comma-separated table lists (`sql::completion_context`).
 - **Config**: always `rustgrid_config::ConfigStore`; bump the matching `*_VERSION` and extend
   `migrate()` on schema changes. Secrets only in encrypted `secrets.json`/`secret.key`. Keymap
   overrides, grid field layouts, colours/remarks, group tree, UI state live in `settings.json`.
@@ -333,44 +383,83 @@ never in UI code) and **small install size is a hard requirement**.
   per repaint -> IME lag); repaint only first/last staged change + blur. Clicking a grid cell
   focuses its field (grid bumps `cell_click_serial` only on selection move; pane consumes one
   serial + `scroll_to_item`). Temporal fields reuse the picker.
+- **Saved query library**: `Queries` always lists the indexed `.sql` files. No tree selection shows
+  every query; connection selection includes that connection and its group's files; database
+  selection includes every schema; schema selection includes its files and database-level files.
+  The query root is `AppSettings::queries_dir` (`None` means `<data dir>/queries`); all query,
+  workspace and group file paths use `ConfigStore::queries_dir`. Folder changes never move files;
+  optional copy skips existing files. Unavailable configured folders stay configured and block saves.
+- **Workspaces** (`app/workspaces_view.rs`, `workspaces.json`): each lists connection profile ids and
+  owns `_workspaces/<id>/*.sql`. An active workspace filters the tree snapshot and the query list;
+  the saved tree layout is never pruned (dragging is off). `ConfigStore` writes script entries
+  straight to the file, so `persist_workspaces` takes `scripts` from disk before saving. Switching
+  notifies `SidebarHost`: its handlers must be plain closures, not `cx.listener` (double borrow
+  aborts). An unreadable file is reported and never overwritten.
+  `Workspace::ssh` can replace a connection's own SSH settings (`RemoteOptions::workspace_id`): pass
+  every profile through `AppView::resolve_remote` before connecting, exporting or reading its remote
+  host. Its secret is `<workspace id>#ssh` in `secrets.json`.
 - **Query tabs**: query grids are normal `GridState`s in `AppView::grids` with `sql = Some` and
   `show_toolbar = false`; `QueryTab::grid_id` links back; paging is client-side
-  (`page_size = rows.len()`); reload re-runs stored SQL. `Connection::execute_query` returns
-  metadata only: re-attach catalog `primary_key`/`data_type` on first run **and every reload**
-  (`run_query` + `reload_query`) or edits degrade to all-column keys (1292). Editable only when
-  `sqlparser` infers one table (`sql::infer_single_table`). Result grids use compact result
-  toolbar (right end 单元格编辑器; panel starts 160px, split grows via
-  `ensure_query_result_height_for_grid`, grip clamped to keep toolbar/footer/rows visible; write
-  reload keeps selection). Result tabs (信息 + one tag per result set) scroll with ◀/▶ measured
-  post-layout (`QueryTab::result_tabs`). **导出结果**: one result, or multi-select -> one `.xlsx`
-  workbook (one sheet each; other formats one file each). **Group queries** (from selected tree
-  group) run same SQL on every member connection, one result page per connection; missing
-  password/connect/statement errors show in that connection's page (never global dialog); no
-  database selected so each runs in own default context; closed members connect without tree
-  expansion; saved under `queries/_groups/<group-id>/<name>.sql`. Saved queries: Save/Ctrl+S
-  overwrites bound `.sql` silently; prompts only if unsaved or bound file moved/deleted; Queries
-  main tab lists sortable 3-column table scoped by tree selection.
+  (`page_size = rows.len()`); reload re-runs stored SQL. A query tab's selected schema must carry through
+  reruns, catalog metadata lookup, and result-grid writes; SQL Server qualifies only catalog-confirmed
+  unqualified relation names in its pinned schema session. Options → SQL Execution `query_row_limit`
+  (default 0 = no limit) caps each result set (`cap_result_rows`) and `sql::limit_query_sql` adds
+  a server-side `LIMIT`/`TOP`/`FETCH FIRST` only when safe (skips existing limits/TOP, row locks,
+  ClickHouse `SETTINGS`/`FORMAT`, SQL Server `OFFSET`/`INTO`/`UNION`/CTE/`FOR XML`; Generic never
+  rewrites); `row_limit_hit` drives the 信息 tab notice/link, and group queries apply it per target
+  dialect.
+  `Connection::execute_query` returns metadata only: re-attach catalog
+  `primary_key`/`data_type` on first run **and every reload** (`run_query` + `reload_query`) or
+  edits degrade to all-column keys (1292). Editable only when `sqlparser` infers one table
+  (`sql::infer_single_table`). Result grids use compact result toolbar (right end 单元格编辑器;
+  panel starts 160px, split grows via `ensure_query_result_height_for_grid`, grip clamped to keep
+  toolbar/footer/rows visible; write reload keeps selection). Result tabs (信息 + one tag per
+  result set) scroll with ◀/▶ measured post-layout (`QueryTab::result_tabs`). **导出结果**: one
+  result, or multi-select -> one `.xlsx` workbook (one sheet each; other formats one file each).
+  **Group queries** (from selected tree group) run same SQL on every member connection, one
+  result page per connection; missing password/connect/statement errors show in that
+  connection's page (never global dialog); no database selected so each runs in own default
+  context; closed members connect without tree expansion; saved under
+  `queries/_groups/<group-id>/<name>.sql`. Saved queries: Save/Ctrl+S overwrites an internal
+  saved query in place silently; external `.sql` files and new queries open the save dialog
+  (`begin_save_query`), whose 保存到本地 button uses a file picker (`save_query_locally`). 打开
+  selects an internal saved query or opens a local `.sql` (`begin_open_query`/`browse_sql_file`);
+  recent local files (`recent_sql_files`, max 10) live in `settings.json`. The Queries main tab
+  lists a sortable 3-column table scoped by tree selection.
+- **Command-line tab** (`app/cli.rs`, opened from connection/database context menus): each prompt
+  line runs through `Connection::execute_query` and appends an ASCII table to scrollback (renders
+  at most 1000 rows; clips each cell at 80 display columns); history and context completion live
+  in `CliTabState`/`CliCompletionState`; Tab opens/accepts completions, Enter only accepts while
+  the completion menu is open and otherwise runs, clicking the pane refocuses the prompt;
+  scrollback windows rows using fixed `CLI_LINE_HEIGHT`.
 - **Trees/object list/tabs/lists**: object list (Tables/Views) is column-major, wraps right into
   columns by viewport height, scrolls horizontally via `overflow_x_scroll` wrapped in
   `ScrollableMask::vertical_wheel` + own hscrollbar (`render_object_hscrollbar`; gpui-pre paints
   none for `overflow_*`). Schema-qualified engines (SQL Server, PostgreSQL, Oracle, Dameng) add
   a schema level (database -> schema -> 表/视图/函数/查询/备份); queries/backups duplicated under
-  each schema. Plain click selects; clicking an already-open database/schema shows its objects
+  each schema. `tree_group_schemas` (Options → General / sidebar button, on) turned off drops that
+  level: categories sit under the database and labels are qualified. Ask `lists_schemas_flat`;
+  `open_object_pane`/`show_object_category` then ignore a schema scope. Whatever opens a database
+  must also call `load_schemas`, or the tree falls back to the flat list. Plain click selects; clicking an already-open database/schema shows its objects
   for active tab (`show_database_objects`/`show_schema_objects`); double-click/Enter opens or
   toggles (`opened_schemas`, `select_schema`). Tree 刷新 merges loaded databases then reloads
   previously loaded/failed tables **and** routines by new list positions (keep pairing or
   Functions goes stale). Tree search matches only already-loaded data (no catalog queries):
   groups/paths, connections/`group.connection`, tables by bare/`schema.table`/
   `database.schema.table`, schemas, remarks; prune unmatched branches (only 表/视图 shown while
-  filtering); Down/Up in search focuses results; Esc/✕ restores. Groups persist in `settings.json`
-  (`ConnectionGroup`/`GroupEntry` by profile id; `reconcile_tree` prunes/appends; drag reorder
-  before/after/into with deferred indicator, never into descendant; delete keeps children;
-  F2 rename; new group 新分组 edits in place). Tree row colour/remark stored locally in
+  filtering); Down/Up in search focuses results; Esc/✕ restores. All name searches (tree, object
+  lists, query list, backup/sync pickers) use `app/name_search.rs` (`NameSearch` built once per
+  list rebuild): case-insensitive, ignore word separators `_`/`-`/`.`/`:`/spaces on both sides
+  with word order preserved; punctuation-only queries match literally. Groups persist in
+  `settings.json` (`ConnectionGroup`/`GroupEntry` by profile id; `reconcile_tree` prunes/appends;
+  drag reorder before/after/into with deferred indicator, never into descendant; delete keeps
+  children; F2 rename; new group 新分组 edits in place). Tree row colour/remark stored locally in
   `settings.json` (colour tints subtree + tabs). Tab strip sizes 260px..120px then scrolls with
   arrows/wheel; drag reorder uses gpui `on_drag` preview, `drag_over` edge, auto-scroll, reorder
   once in `on_drop` via deferred listeners (never notify tab bar inside its own listener); close
-  right context menu. File drop uses `app/file_drop.rs` `classify_dropped_file` (SQLite only so
-  far). List pages share `ListSelection` (`src/list_select.rs` + `app/list_ops.rs`: click/
+  right context menu. File drop (`app/file_drop.rs` `classify_dropped_file`) opens a SQLite
+  database as a connection or a `.sql` file in a query tab (without running it). List pages share
+  `ListSelection` (`src/list_select.rs` + `app/list_ops.rs`: click/
   Ctrl-click/Shift-click/rubber-band), detail metrics (`DETAIL_ROW_HEIGHT` 28, header 32,
   `DETAIL_BADGE_SIZE` 18), sortable columns (`DetailSort`/`SortKey`), fitted drag-resizable
   columns (`ui::DetailColumns`), layout toggle per `VIEW_PAGE_*` (defaults 平铺网格; Tables key
@@ -390,7 +479,10 @@ never in UI code) and **small install size is a hard requirement**.
   AES-128-CBC (`libcckeylibcckey`/`libcciv libcciv `) else v1 Blowfish; 导出连接 encrypts
   passwords with XChaCha20-Poly1305 under fixed built-in key (`password_protection: "builtin"`)
   only when 导出密码 is ticked; DataGrip import accepts `.idea/dataSources.xml` or clipboard,
-  returns structured diagnostics, rejects unknown path macros. PostgreSQL extension manager
+  returns structured diagnostics, rejects unknown path macros. Pasted connection URLs
+  (`SourceFormat::ConnectionUrl`, `looks_like_connection_url`) accept JDBC/R2DBC/`scheme://` DSNs
+  for PostgreSQL/MySQL/MariaDB/ClickHouse (multi-host keeps the first host; PostgreSQL `hostaddr`
+  is rejected). PostgreSQL extension manager
   (database menu when `DriverCapability::Extensions`): driver owns SQL via
   `list_extensions`/`apply_extension`/`extension_sql`; `supports_extension_cascade` hides CASCADE
   on PG 9.3–9.5; success reloads extensions + tables/routines/schemas; disconnect closes window.
@@ -412,7 +504,11 @@ never in UI code) and **small install size is a hard requirement**.
   `vendor/sqlx-mysql` never negotiates `CLIENT_DEPRECATE_EOF` (UDAL sends plain OK after
   metadata). Query editor `execute_query` uses text protocol on a pinned pooled connection and
   classifies result sets by leading keyword (`returns_result_set` -> `raw_sql.fetch_all`, else
-  `execute`); keep keyword list in sync. Pure column reorder is invisible to `ColumnDef` diff:
+  `execute`); keep keyword list in sync. **MyCat** (detected by `mycat` in `VERSION()` or
+  `1047 Prepare unsupported!` probe; falls back to text protocol + `needs_database`): `mycat_sql`
+  collapses whitespace and drops the selected schema qualifier for MyCat's DDL parser, `SHOW FULL
+  TABLES` rows are deduplicated, and `mycat_config ...` must use the multi-result path because it
+  returns either a result set or an OK packet. Pure column reorder is invisible to `ColumnDef` diff:
   `schema_sql` compares relative order (`reordered_column_names`) and emits `MODIFY COLUMN ...
   FIRST/AFTER`. Grants read `information_schema.*_PRIVILEGES` incl. `IS_GRANTABLE`; keep unknown
   `PRIVILEGE_TYPE` (e.g. `USAGE` from `GRANT USAGE ON db.* WITH GRANT OPTION`) and show grant
@@ -546,12 +642,15 @@ never in UI code) and **small install size is a hard requirement**.
 
 ## Implemented scope
 
-Connections (groups, colours/remarks, import/export incl. DataGrip, tunnels/TLS, file drop for
-SQLite); databases/schemas; tables/views (editable paginated grid + form, filter/sort/field
-layout/freeze, find/replace, copy/paste, context actions incl. copy table + Script As);
-per-engine table designer; SQL editor (highlight/completion/Beautify/Explain/multi-statement,
-saved/group queries, Run/Dump SQL File, result export); users/privileges; routines/view
-designers; PostgreSQL extensions; sequences; `.rgbak` backup/restore; cross-engine sync; spatial
-WKT + geometry panel. Deliberately disabled stubs: unsupported table toolbar
-`Design/New/Delete Table` buttons and query editor `Query Builder`/`Snippets` — leave disabled
-unless asked. Out of scope: engines beyond those listed above.
+Connections (groups, colours/remarks, import/export incl. DataGrip + pasted JDBC/R2DBC/DSN URLs,
+tunnels/TLS, file drop for SQLite + `.sql`); databases/schemas; tables/views (editable paginated
+grid + form, filter/sort/field layout/freeze, find/replace, copy/paste, context actions incl.
+copy table + Script As); per-engine table designer; SQL editor (highlight/completion with
+FROM/JOIN tables, Beautify/Explain/multi-statement, saved/group queries, open/save local `.sql` +
+recent files, Run/Dump SQL File, result export, query row limit); command-line tab;
+users/privileges; routines/view designers; PostgreSQL extensions; sequences; `.rgbak`
+backup/restore; cross-engine sync; spatial WKT + geometry panel. Word-separator-insensitive
+name search applies to trees, object lists and pickers. Deliberately disabled stubs: unsupported
+table toolbar `Design/New/Delete Table` buttons and query editor `Query Builder` —
+leave disabled unless asked. Snippets (`app/sql_snippets.rs`) are static templates per `DriverDialect`; the kit has no snippet tab
+stops, so `SqlEditor` selects the first part itself (`accepted`). Out of scope: engines beyond those listed above.

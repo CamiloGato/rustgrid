@@ -416,6 +416,10 @@ impl Driver for SqlServerDriver {
             server.command_timeout(Some(Duration::from_secs(seconds)));
         }
 
+        let connect_timeout = settings
+            .connect_timeout
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
         // With TLS/SSL off and the login-only handshake enabled, remember an `ENCRYPT_NOT_SUP`
         // copy of the fully configured connection so a legacy-TLS handshake failure can retry
         // without TLS in the login packet (SQL Server 2008 R2 / 2012, which only offer TLS 1.0/1.1).
@@ -425,7 +429,12 @@ impl Driver for SqlServerDriver {
                 fallback.encryption(EncryptionLevel::NotSupported);
                 fallback
             });
-        let manager = ConnectionManager::new(server, settings.init_sql.clone(), plaintext_login);
+        let manager = ConnectionManager::new(
+            server,
+            settings.init_sql.clone(),
+            connect_timeout,
+            plaintext_login,
+        );
         // `min_idle(1)` makes `build` establish (and therefore validate) one connection up
         // front, so a bad password surfaces from `connect` rather than on first use.
         let mut builder = bb8::Pool::builder()
@@ -441,9 +450,13 @@ impl Driver for SqlServerDriver {
             builder = builder.idle_timeout(Some(Duration::from_secs(seconds)));
         }
 
-        let pool = builder.build(manager).await.map_err(map_connect_error)?;
+        let pool = builder
+            .build(manager.clone())
+            .await
+            .map_err(map_connect_error)?;
         Ok(Box::new(SqlServerConnection::new(
             pool,
+            manager,
             settings.read_only,
             tunnel,
         )))

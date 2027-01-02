@@ -5,7 +5,7 @@ const TITLEBAR_ICON_BUTTON: f32 = 34.0;
 /// Width of the theme dropdown panel, used to right-align it under its button.
 const THEME_MENU_WIDTH: f32 = 168.0;
 /// The project's public repository, opened by the 关于 page's GitHub link.
-pub(super) const GITHUB_URL: &str = "https://github.com/yisier/rustgrid";
+pub(super) const GITHUB_URL: &str = "https://github.com/CamiloGato/rustgrid";
 /// Engines shown greyed out in the New Connection menu: listed in Navicat's order, but not yet
 /// implemented. Registered drivers are added from the registry and ordered by their descriptor's
 /// `order`; these placeholders occupy their slots until an engine ships.
@@ -269,6 +269,38 @@ impl AppView {
                 t!(label_key).to_string()
             };
             bar = bar.child(self.render_main_tab(tab, icon, label, cx));
+        }
+
+        if self.main_tab == MainTab::Queries {
+            bar = bar
+                .child(main_separator(theme))
+                .child(self.main_button(
+                    "queries-open-folder",
+                    "icons/folder.svg",
+                    t!("query.folder.open").to_string(),
+                    MainButtonState {
+                        active: false,
+                        enabled: true,
+                        caret: false,
+                    },
+                    cx.listener(|this, _, _, cx| {
+                        let path = this.config.queries_dir();
+                        let _ = std::fs::create_dir_all(&path);
+                        super::backup::reveal_in_file_manager(&path);
+                        cx.notify();
+                    }),
+                ))
+                .child(self.main_button(
+                    "queries-change-folder",
+                    "icons/folder.svg",
+                    t!("query.folder.change").to_string(),
+                    MainButtonState {
+                        active: false,
+                        enabled: true,
+                        caret: false,
+                    },
+                    cx.listener(|this, _, _, cx| this.choose_queries_dir(cx)),
+                ));
         }
 
         bar

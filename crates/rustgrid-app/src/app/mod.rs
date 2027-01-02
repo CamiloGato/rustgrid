@@ -19,7 +19,7 @@ use gpui::{
 };
 use rustgrid_config::{
     AppSettings, ConfigStore, ConnectionGroup, DEFAULT_EDITOR_FONT_SIZE, FieldLayout, GroupEntry,
-    LanguageSetting, ListSortSetting, ThemeSetting, UpdateSource, WindowGeometry,
+    LanguageSetting, ListSortSetting, ThemeSetting, WindowGeometry,
 };
 use rustgrid_core::{
     AccountKind, BackupObjectKind, CellValue, CollectionDefinition, ColumnDef, ColumnInfo,
@@ -138,6 +138,7 @@ gpui::actions!(
         RunQuery,
         RunSelectedQuery,
         SaveQuery,
+        SaveQueryAs,
         AcceptCompletion,
         SelectAllOccurrences,
         ToggleComment,
@@ -147,6 +148,12 @@ gpui::actions!(
         MoveLinesDown
     ]
 );
+
+// Command-line prompt actions: Tab completes (opening context candidates when the menu is
+// closed, accepting the highlighted one when open) and Shift+Tab cycles backwards. Bound in
+// `CliInput > Input` so they win over the kit's Input `Tab -> IndentInline` and Root focus
+// traversal bindings, while the prompt owns focus.
+gpui::actions!(cli, [CliTabCompletion, CliPrevCompletion]);
 
 // Workspace-wide commands, handled on the main window's root (`WORKSPACE_CONTEXT`), so they work
 // from any pane.
@@ -361,6 +368,8 @@ const QUERY_EDITOR_CONTEXT: &str = "QueryEditor";
 /// The editor's own `Input` context as seen from the query editor, for key bindings that must tie
 /// with the kit's text-input bindings and outrank them (later bindings win at equal depth).
 const QUERY_EDITOR_INPUT_CONTEXT: &str = "QueryEditor > Input";
+const CLI_CONTEXT: &str = "CliInput";
+const CLI_INPUT_CONTEXT: &str = "CliInput > Input";
 
 /// The stable settings key for the Queries tab's remembered list layout.
 pub(super) const VIEW_PAGE_QUERIES: &str = "queries";
@@ -475,9 +484,19 @@ struct SaveQueryDialog {
     /// The connection-tree group a group query is saved under. When set, the dialog shows the
     /// group instead of the connection/database pickers.
     group_id: Option<u64>,
+    /// The active workspace folder, or `None` for the regular connection/database location.
+    workspace_id: Option<String>,
     database: String,
     /// The schema to file the query under, when the query's run target has one selected.
     schema: Option<String>,
+    overwrite_confirmed: bool,
+    error: Option<String>,
+}
+
+struct OpenQueryDialog {
+    connection: String,
+    database: String,
+    query: String,
     error: Option<String>,
 }
 
@@ -634,6 +653,8 @@ struct QueryFileInfo {
     connection_id: String,
     /// The connection-tree group a group query was saved under.
     group_id: Option<u64>,
+    /// The workspace directory a query was saved under.
+    workspace_id: Option<String>,
     /// The database folder holding the file. Empty for a group query.
     database: String,
     /// The schema folder holding the file, when the query was filed under one.
@@ -647,6 +668,9 @@ struct QueryFileInfo {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuerySortColumn {
     Name,
+    Connection,
+    Database,
+    Schema,
     Modified,
     Size,
 }
@@ -1597,6 +1621,7 @@ enum TestStatus {
 
 #[derive(Clone, PartialEq, Eq)]
 enum ContextTarget {
+    RecentSqlFiles,
     Connection(usize),
     /// A connection group in the tree (新建连接 / 删除分组 / 重命名 / 刷新).
     Group {
@@ -1651,6 +1676,8 @@ enum ContextTarget {
         database_index: usize,
         name: String,
     },
+    /// The query toolbar's Snippets menu, for the query tab at this index.
+    QuerySnippets(usize),
     /// The Functions toolbar's "New" menu: pick a function or a procedure.
     NewRoutine {
         connection_index: usize,
@@ -1960,6 +1987,9 @@ struct TreePane {
     /// Whether the tree is currently filtered by the search box, so groups open and empty
     /// categories are skipped instead of the saved expansion being replayed.
     searching: bool,
+    /// Whether a workspace filters the rendered connection snapshot. Persisted layout is never
+    /// pruned; this only affects rows currently built for the sidebar.
+    workspace_filtering: bool,
     /// The active search query (already folded by [`tree_search_query`]), so group rows can tell
     /// whether their own path matches instead of only surviving as the branch to a match.
     search_query: Option<String>,
@@ -2526,6 +2556,10 @@ enum DialogKind {
     Collection,
     Password,
     SaveQuery,
+    Workspace,
+    WorkspaceManager,
+    WorkspaceDelete,
+    OpenQuery,
     Error,
     Confirm,
     /// "Discard unsaved changes?" confirmation guarding a close/navigate action.
@@ -2536,6 +2570,8 @@ enum DialogKind {
     NewKey,
     /// The Redis 设置 TTL modal.
     KeyTtl,
+    /// SQL an AI agent wants to run, by approval serial: the next one needs its own dialog.
+    McpApproval(u64),
 }
 
 /// A transient notification queued by a path that has no `Window`, flushed through `Root` on the
@@ -2763,6 +2799,16 @@ const FIELD_FILTER_CHROME_HEIGHT: f32 = 156.0;
 pub struct AppView {
     registry: Arc<DriverRegistry>,
     config: Arc<ConfigStore>,
+    workspaces: rustgrid_config::WorkspacesFile,
+    workspace_config_writable: bool,
+    workspace_dialog: Option<workspaces_view::WorkspaceDialog>,
+    workspace_manager_open: bool,
+    workspace_delete_confirm: Option<workspaces_view::WorkspaceDeleteConfirm>,
+    workspace_name_input: Option<Entity<TextInput>>,
+    workspace_search_input: Option<Entity<TextInput>>,
+    workspace_ssh_inputs: Option<connection_form::RemoteInputs>,
+    /// The workspace picker above the connection tree's search box.
+    workspace_combo: Entity<ComboBox>,
     /// The last session's tables not yet reopened (their connection is not connected yet), and
     /// its active tab; see `workspace.rs`.
     pending_session_tables: Vec<rustgrid_config::SessionTable>,
@@ -2776,6 +2822,7 @@ pub struct AppView {
     session_signature_saved: u64,
     session_save_pending: bool,
     runtime: Arc<Runtime>,
+    mcp: mcp::AgentState,
     connections: Vec<ConnectionNode>,
     grids: Vec<Entity<GridView>>,
     designs: Vec<Entity<design::TableDesignView>>,
@@ -2859,6 +2906,7 @@ pub struct AppView {
     backup_search_input: Entity<TextInput>,
     /// The open "save query" dialog, if any.
     save_query_dialog: Option<SaveQueryDialog>,
+    open_query_dialog: Option<OpenQueryDialog>,
     query_name_input: Option<Entity<TextInput>>,
     /// The open "export connections" window, if any.
     export_connections_dialog: Option<ConnectionExportDialog>,
@@ -2895,6 +2943,10 @@ pub struct AppView {
     /// The save-query dialog's connection and database pickers.
     save_connection_combo: Option<Entity<ComboBox>>,
     save_database_combo: Option<Entity<ComboBox>>,
+    save_schema_combo: Option<Entity<ComboBox>>,
+    open_connection_combo: Option<Entity<ComboBox>>,
+    open_database_combo: Option<Entity<ComboBox>>,
+    open_query_combo: Option<Entity<ComboBox>>,
     /// The last database names seen per connection profile id, so the save dialog can offer
     /// databases without opening the connection.
     database_cache: BTreeMap<String, Vec<String>>,
@@ -2909,6 +2961,9 @@ pub struct AppView {
     /// `ui::SqlEditor` owns the text, undo/redo, multi-cursor and search; `QueryTab::sql` mirrors
     /// it for the run/save/format paths.
     query_editors: Vec<Option<Entity<ui::SqlEditor>>>,
+    query_diagnostic_tasks: Vec<Option<gpui::Task<()>>>,
+    /// One command-line prompt input per CLI query tab, keyed by the tab's id.
+    cli_inputs: std::collections::HashMap<u64, Entity<TextInput>>,
     /// Read-only SQL preview editors (routine/view ?? tabs), keyed by tab fingerprint.
     preview_editors: std::collections::HashMap<String, Entity<ui::SqlEditor>>,
     /// The diff highlights last applied to each read-only preview (the transfer window's DDL
@@ -3025,6 +3080,7 @@ pub struct AppView {
     form_errors: BTreeSet<FormField>,
     /// The tunnel-layer fields flagged as required by the same validation pass.
     form_tunnel_errors: BTreeSet<connection_form::TunnelField>,
+    form_remote_errors: bool,
     /// The TLS / advanced text inputs of the connection window, keyed by field.
     form_extra_inputs: BTreeMap<connection_form::FormExtra, Entity<TextInput>>,
     /// The engine-specific connection inputs, keyed by their `ConnectionProfile::options` key.
@@ -3035,6 +3091,12 @@ pub struct AppView {
     form_engine_select_anchor: Rc<RefCell<Point<Pixels>>>,
     /// The per-layer text inputs of the tunnel/proxy chain, parallel to `form.settings.tunnel`.
     form_tunnel_inputs: Vec<connection_form::TunnelInputs>,
+    /// SSH options entered on the remote-driver page.
+    form_remote_inputs: Option<connection_form::RemoteInputs>,
+    /// The dialog that fills the form from a pasted connection string, while it is open.
+    form_connection_string: Option<connection_string::ConnectionStringDialog>,
+    /// What the last connection string filled in, shown under the form's tab bar.
+    form_notice: Option<String>,
     /// The connection window's custom select (TLS mode): whether its menu is open and where its
     /// trigger sits.
     form_select_open: bool,
@@ -3067,6 +3129,9 @@ pub struct AppView {
     /// Whether the table designer's field list shows each column's default value. Set from the 表格
     /// page of the Options window; on by default.
     designer_show_defaults: bool,
+    /// Whether the connection tree groups objects by schema (on, the default) or lists every
+    /// schema's objects together under qualified names (Options → General; the sidebar button).
+    tree_group_schemas: bool,
     /// Whether a single changed cell saves itself when its edit is left. Set from the 数据 page
     /// of the Options window; on by default.
     grid_auto_save: bool,
@@ -3103,6 +3168,8 @@ pub struct AppView {
     max_statements_per_run: u32,
     /// Stop a script at its first failing statement (Options → General).
     stop_on_error: bool,
+    /// The most rows one query result set may return, 0 for no limit (Options → SQL 执行).
+    query_row_limit: u32,
     /// Each query tab's 信息 text, in a read-only editor (select, Shift+arrows, Ctrl+C), by tab id.
     query_info_editors: std::collections::HashMap<u64, Entity<ui::SqlEditor>>,
     /// A group query's current connection/statement error, in a read-only editor (select and
@@ -3183,15 +3250,9 @@ pub struct AppView {
     options_theme: ThemeSetting,
     /// The 常规 page's theme dropdown, built on the first Options open.
     theme_combo: Option<Entity<ComboBox>>,
-    /// Where the updater checks for and downloads a new release (选项 → 关于).
-    update_source: UpdateSource,
-    /// The staged 关于 page 更新源, applied on 确定 like every other Options setting.
-    options_update_source: UpdateSource,
-    /// The 关于 page's 更新源 dropdown, built on the first Options open.
-    update_source_combo: Option<Entity<ComboBox>>,
     /// The SQL editor font family; empty means the built-in default.
     editor_font_family: String,
-    editor_font_size: u32,
+    editor_font_size: f32,
     /// The navigation panel's font family; empty means the system default.
     nav_font_family: String,
     /// The navigation panel's font size in px.
@@ -3214,7 +3275,7 @@ pub struct AppView {
     options_section: OptionsSection,
     /// Staged editor settings, applied on OK so Cancel discards them.
     options_editor_font_family: String,
-    options_editor_font_size: u32,
+    options_editor_font_size: f32,
     /// The staged 常规 page navigation-panel font family and size, applied on OK.
     options_nav_font_family: String,
     options_nav_font_size: f32,
@@ -3244,6 +3305,8 @@ pub struct AppView {
     options_restore_session: bool,
     /// The staged 常规 page toggle (single-click opens objects), applied on OK.
     options_single_click_open: bool,
+    /// The staged 常规 page toggle (group objects by schema), applied on OK.
+    options_tree_group_schemas: bool,
     /// The staged 数据 page data directory, applied on OK. Empty means no valid value.
     options_data_dir: String,
     /// The 数据 page's editable data-directory field.
@@ -3262,6 +3325,9 @@ pub struct AppView {
     options_max_statements: String,
     options_max_statements_input: Option<Entity<TextInput>>,
     options_stop_on_error: bool,
+    /// The staged SQL 执行 page query row limit (as typed), applied on OK.
+    options_query_row_limit: String,
+    options_query_row_limit_input: Option<Entity<TextInput>>,
     /// The Options window's right-click menu on a setting: where, and the setting's label.
     options_copy_menu: Option<(Point<Pixels>, String)>,
     /// The setting the Options window points out (e.g. from the query's statement-limit notice).
@@ -3306,9 +3372,6 @@ pub struct AppView {
     update_progress: Option<(u64, Option<u64>)>,
     /// Whether the once-per-launch startup update check has been kicked off.
     update_checked: bool,
-    /// Identifies the newest update check: a check that finishes after the 更新源 choice started
-    /// another one is stale and must not overwrite the newer result.
-    update_check_serial: u64,
     /// Last data revision handed to the cached `TreePane` / `TabBar`, so they re-render only when
     /// what they read from `AppView` actually changed (they are embedded with `.cached`, which
     /// otherwise freezes them until they are explicitly notified).
@@ -3377,6 +3440,11 @@ pub struct AppView {
     /// The remembered list layout per page (详细列表 / 平铺网格), keyed by a stable page id and
     /// persisted in settings so each page keeps its own choice.
     view_modes: BTreeMap<String, String>,
+    /// Optional saved-query root; None follows the active data directory.
+    queries_dir: Option<std::path::PathBuf>,
+    /// The configured query folder could not be read at the last scan.
+    queries_dir_missing: bool,
+    recent_sql_files: Vec<std::path::PathBuf>,
     /// Remembered expanded databases per connection-profile id, restored when a connection's
     /// database list first loads.
     remembered_db_expansion: BTreeMap<String, Vec<String>>,
@@ -3550,8 +3618,10 @@ pub struct AppView {
 
 mod backup;
 mod changelog;
+mod cli;
 mod collection;
 mod connection_form;
+mod connection_string;
 mod database;
 mod db_dialog;
 mod design;
@@ -3585,6 +3655,8 @@ mod info_pane;
 mod keymap;
 pub(crate) mod line_edit;
 mod list_ops;
+mod mcp;
+mod name_search;
 mod object_columns;
 mod objects;
 mod options;
@@ -3601,7 +3673,9 @@ mod scroll_axis;
 mod sequence;
 mod sidebar;
 mod sql_completion;
+mod sql_diagnostics;
 pub(crate) mod sql_lex;
+mod sql_snippets;
 mod sync;
 mod table_paste;
 mod table_transfer;
@@ -3620,6 +3694,7 @@ mod view_view;
 mod widgets;
 mod window_geometry;
 mod workspace;
+mod workspaces_view;
 
 use info_pane::{InfoPane, SidebarHost};
 
@@ -3770,7 +3845,24 @@ impl AppView {
         settings: AppSettings,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let (mut workspaces, workspace_config_writable, workspace_load_error) =
+            match config.load_workspaces() {
+                Ok(file) => (file, true, None),
+                Err(error) => (
+                    rustgrid_config::WorkspacesFile::default(),
+                    false,
+                    Some(error.to_string()),
+                ),
+            };
         let secrets = config.load_secrets().unwrap_or_default();
+        for workspace in &mut workspaces.workspaces {
+            if let Some(ssh) = workspace.ssh.as_mut() {
+                ssh.secret = secrets
+                    .get(&crate::form::remote_secret_key(&workspace.id))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
         let data_dir = config.root().display().to_string();
         // 启动时恢复 owns every bit of restored tree state — the open connections/databases as well
         // as the expansion of connections, databases and groups. With it off, the tree starts
@@ -3781,9 +3873,13 @@ impl AppView {
             .load_profiles()
             .unwrap_or_default()
             .into_iter()
-            .map(|profile| {
+            .map(|mut profile| {
                 let password = secrets.get(&profile.id).cloned();
-                let password_saved = password.is_some();
+                let remote_secret = secrets
+                    .get(&crate::form::remote_secret_key(&profile.id))
+                    .cloned();
+                profile.settings.remote.secret = remote_secret.clone().unwrap_or_default();
+                let password_saved = password.is_some() || remote_secret.is_some();
                 let expanded =
                     restore_session && settings.expanded_connections.contains(&profile.id);
                 ConnectionNode {
@@ -3841,6 +3937,10 @@ impl AppView {
             // later, wins; the handler lets the keystroke fall through to the kit when no menu is
             // open (see `AppView::render_query_editor`).
             KeyBinding::new("tab", AcceptCompletion, Some(QUERY_EDITOR_INPUT_CONTEXT)),
+            // Tab inside the command-line prompt opens/accepts completions instead of indenting
+            // or moving focus; Shift+Tab cycles backwards through the candidate list.
+            KeyBinding::new("tab", CliTabCompletion, Some(CLI_INPUT_CONTEXT)),
+            KeyBinding::new("shift-tab", CliPrevCompletion, Some(CLI_INPUT_CONTEXT)),
         ]);
         // Every user command's keystrokes: built-in defaults, replaced by the settings' overrides,
         // and re-bound when the Options window applies a change.
@@ -3966,6 +4066,7 @@ impl AppView {
             session_signature_saved: 0,
             session_save_pending: false,
             runtime,
+            mcp: mcp::AgentState::default(),
             connections,
             grids: Vec::new(),
             designs: Vec::new(),
@@ -4038,6 +4139,7 @@ impl AppView {
                 })
             },
             save_query_dialog: None,
+            open_query_dialog: None,
             query_name_input: None,
             export_connections_dialog: None,
             export_connections_window: None,
@@ -4064,6 +4166,10 @@ impl AppView {
             key_ttl_input: None,
             save_connection_combo: None,
             save_database_combo: None,
+            save_schema_combo: None,
+            open_connection_combo: None,
+            open_database_combo: None,
+            open_query_combo: None,
             database_cache,
             save_query_focus_pending: false,
             query_focus: cx.focus_handle(),
@@ -4071,6 +4177,8 @@ impl AppView {
             query_focus_attempts: 0,
             grid_focus_pending: false,
             query_editors: Vec::new(),
+            query_diagnostic_tasks: Vec::new(),
+            cli_inputs: std::collections::HashMap::new(),
             preview_editors: std::collections::HashMap::new(),
             preview_decorations: std::collections::HashMap::new(),
             completion_catalog: Arc::new(std::sync::RwLock::new(
@@ -4135,11 +4243,15 @@ impl AppView {
             form_odbc_driver: None,
             form_errors: BTreeSet::new(),
             form_tunnel_errors: BTreeSet::new(),
+            form_remote_errors: false,
             form_extra_inputs: BTreeMap::new(),
             form_engine_inputs: BTreeMap::new(),
             form_engine_select_open: None,
             form_engine_select_anchor: Rc::new(RefCell::new(Point::default())),
             form_tunnel_inputs: Vec::new(),
+            form_remote_inputs: None,
+            form_connection_string: None,
+            form_notice: None,
             form_select_open: false,
             form_select_anchor: Rc::new(RefCell::new(Point::default())),
             form_tunnel_select_open: false,
@@ -4159,6 +4271,7 @@ impl AppView {
             grid_show_comments: settings.grid_show_comments,
             grid_show_types: settings.grid_show_types,
             designer_show_defaults: settings.designer_show_defaults,
+            tree_group_schemas: settings.tree_group_schemas,
             grid_auto_save: settings.grid_auto_save,
             grid_field_layouts: settings.grid_field_layouts.clone(),
             object_list_layouts: settings.object_list_layouts.clone(),
@@ -4177,7 +4290,7 @@ impl AppView {
             single_click_open: settings.single_click_open,
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
-            update_source: settings.update_source,
+            query_row_limit: settings.query_row_limit,
             query_info_editors: std::collections::HashMap::new(),
             sequence_inputs: std::collections::HashMap::new(),
             batch_error_editors: std::collections::HashMap::new(),
@@ -4271,7 +4384,16 @@ impl AppView {
                 })
             },
             delete_confirm: None,
-            error_dialog: None,
+            error_dialog: workspace_load_error,
+            workspace_combo: workspaces_view::workspace_combo(&workspaces, app.clone(), cx),
+            workspaces,
+            workspace_config_writable,
+            workspace_dialog: None,
+            workspace_manager_open: false,
+            workspace_delete_confirm: None,
+            workspace_name_input: None,
+            workspace_search_input: None,
+            workspace_ssh_inputs: None,
             busy: None,
             grid_clipboard: Rc::new(RefCell::new(GridClipboard::default())),
             pending_toasts: Vec::new(),
@@ -4294,7 +4416,6 @@ impl AppView {
             language_combo: None,
             options_theme: theme_setting,
             theme_combo: None,
-            update_source_combo: None,
             editor_font_family: settings.editor_font_family.clone(),
             editor_font_size: settings.editor_font_size,
             nav_font_family: settings.nav_font_family.clone(),
@@ -4327,6 +4448,7 @@ impl AppView {
             options_preserve_object_search: settings.preserve_object_search,
             options_restore_session: settings.restore_session,
             options_single_click_open: settings.single_click_open,
+            options_tree_group_schemas: settings.tree_group_schemas,
             options_data_dir: data_dir,
             options_data_dir_input: None,
             options_data_dir_error: None,
@@ -4337,7 +4459,8 @@ impl AppView {
             options_max_statements: settings.max_statements_per_run.to_string(),
             options_max_statements_input: None,
             options_stop_on_error: settings.stop_on_error,
-            options_update_source: settings.update_source,
+            options_query_row_limit: settings.query_row_limit.to_string(),
+            options_query_row_limit_input: None,
             options_copy_menu: None,
             options_highlight: None,
             options_shortcuts: settings.shortcuts.clone(),
@@ -4361,7 +4484,6 @@ impl AppView {
             update_notes: None,
             update_progress: None,
             update_checked: false,
-            update_check_serial: 0,
             tree_revision: 0,
             tab_revision: 0,
             tree_layout,
@@ -4389,6 +4511,12 @@ impl AppView {
             info_open: settings.show_info_pane,
             form_open: false,
             view_modes: settings.view_modes.clone(),
+            queries_dir_missing: settings
+                .queries_dir
+                .as_ref()
+                .is_some_and(|path| std::fs::read_dir(path).is_err()),
+            queries_dir: settings.queries_dir.clone(),
+            recent_sql_files: settings.recent_sql_files.into_iter().take(10).collect(),
             remembered_db_expansion,
             info_loaded_for: None,
             info_refresh: false,
@@ -4789,10 +4917,12 @@ impl AppView {
             }
         }
         if let Err(error) = self.config.save_settings(&AppSettings {
+            recent_sql_files: self.recent_sql_files.clone(),
             theme: self.theme_setting,
             language: self.language,
             show_info_pane: self.info_open,
             view_modes: self.view_modes.clone(),
+            queries_dir: self.queries_dir.clone(),
             editor_font_family: self.editor_font_family.clone(),
             editor_font_size: self.editor_font_size,
             nav_font_family: self.nav_font_family.clone(),
@@ -4816,6 +4946,7 @@ impl AppView {
             grid_show_comments: self.grid_show_comments,
             grid_show_types: self.grid_show_types,
             designer_show_defaults: self.designer_show_defaults,
+            tree_group_schemas: self.tree_group_schemas,
             grid_auto_save: self.grid_auto_save,
             sync_hide_same: self.sync.hide_same,
             shortcuts: self.shortcuts.clone(),
@@ -4824,15 +4955,14 @@ impl AppView {
             single_click_open: self.single_click_open,
             max_statements_per_run: self.max_statements_per_run,
             stop_on_error: self.stop_on_error,
-            update_source: self.update_source,
+            query_row_limit: self.query_row_limit,
             window_geometry: if self.restore_session {
                 self.window_geometry
             } else {
                 None
             },
         }) {
-            // Preferences failing to persist is not worth a modal; note it in the log line only.
-            let _ = error;
+            eprintln!("Failed to save settings: {error}");
         }
     }
 
@@ -4917,7 +5047,7 @@ impl AppView {
 
     /// The SQL editor's font size in px, clamped to a usable range.
     pub(super) fn editor_font_size(&self) -> f32 {
-        self.editor_font_size.clamp(8, 48) as f32
+        self.editor_font_size.clamp(8.0, 48.0)
     }
 
     /// A panel's font family, or `None` for the system default.
@@ -5047,6 +5177,12 @@ impl AppView {
         for editor in self.open_sql_editors() {
             editor.update(cx, |editor, cx| editor.set_font(font.clone(), size, cx));
         }
+        let design_font = font.to_string();
+        for design in &self.designs {
+            design.update(cx, |design, cx| {
+                design.set_editor_font(design_font.clone(), size, cx)
+            });
+        }
     }
 
     /// Apply the 编辑器 settings (font, size, 显示行号, 自动换行) to every open SQL editor, so a
@@ -5083,6 +5219,12 @@ impl AppView {
                 editor.set_display_options(font.clone(), size, false, word_wrap, window, cx)
             });
         }
+        let design_font = font.to_string();
+        for design in &self.designs {
+            design.update(cx, |design, cx| {
+                design.set_editor_font(design_font.clone(), size, cx)
+            });
+        }
     }
 
     /// The remembered list layout for a page, defaulting to 详细列表.
@@ -5090,7 +5232,11 @@ impl AppView {
         self.view_modes
             .get(page)
             .map(|value| ViewMode::from_id(value))
-            .unwrap_or_default()
+            .unwrap_or(match page {
+                // Where a query is filed matters as much as its name, so its columns show first.
+                VIEW_PAGE_QUERIES => ViewMode::Detail,
+                _ => ViewMode::default(),
+            })
     }
 
     /// A page's list layout, using `default` until the user picks one explicitly. Key-value
@@ -5564,6 +5710,9 @@ impl AppView {
                 input.update(cx, |input, cx| input.set_theme(theme, cx));
             }
         }
+        for input in self.cli_inputs.values() {
+            input.update(cx, |input, cx| input.set_theme(theme, cx));
+        }
         self.form_db_picker.set_theme(theme, cx);
         self.object_search_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
@@ -5653,9 +5802,13 @@ impl AppView {
             self.query_schema_combo.as_ref(),
             self.save_connection_combo.as_ref(),
             self.save_database_combo.as_ref(),
+            self.save_schema_combo.as_ref(),
+            Some(&self.workspace_combo),
+            self.open_connection_combo.as_ref(),
+            self.open_database_combo.as_ref(),
+            self.open_query_combo.as_ref(),
             self.language_combo.as_ref(),
             self.theme_combo.as_ref(),
-            self.update_source_combo.as_ref(),
             self.editor_font_combo.as_ref(),
             self.editor_size_combo.as_ref(),
             self.nav_font_combo.as_ref(),
@@ -5790,6 +5943,7 @@ impl AppView {
                 }),
             ))
             .child(center)
+            .child(self.render_mcp_status(cx))
             .child(
                 div()
                     .flex()
@@ -6024,6 +6178,7 @@ fn sync_kit_text_color(theme: Theme, cx: &mut App) {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.mcp.start(cx);
         self.track_session(cx);
         // A main tab the current connection cannot use (Users/Functions/Sequences/Backups hidden
         // on engines without them, or a tab needing an open database) must not stay active after
@@ -6074,6 +6229,7 @@ impl Render for AppView {
         self.sync_db_option_combos(cx);
         self.sync_query_combos(cx);
         self.sync_save_dialog_combos(cx);
+        self.sync_open_query_combos(cx);
         self.sync_language_combo(cx);
         self.sync_theme_combo(cx);
         self.sync_editor_combos(cx);
@@ -6085,7 +6241,10 @@ impl Render for AppView {
         // one (a titlebar button) or the user opens 选项 → 关于.
         if !self.update_checked {
             self.update_checked = true;
-            self.check_for_updates(false, cx);
+            // Tests draw this view too; the network answer would reach them from another thread.
+            if !cfg!(test) {
+                self.check_for_updates(false, cx);
+            }
         }
         // Remember the main window so closing it can take the Backup/Restore window with it.
         if self.main_window_id.is_none() {
@@ -6205,22 +6364,29 @@ impl Render for AppView {
             }
         }
         if self.query_focus_pending {
-            // Focus the editor itself so the caret is there and typing goes in. The editor is built
-            // on its first render, so a just-opened tab gets it on the next frame.
-            let editor = self
-                .active_query
-                .and_then(|index| self.query_editors.get(index).cloned().flatten());
-            let focused = editor
-                .is_some_and(|editor| editor.update(cx, |editor, cx| editor.focus(window, cx)));
-            if focused || self.active_query.is_none() || self.query_focus_attempts >= 5 {
-                if !focused {
-                    window.focus(&self.query_focus, cx);
-                }
+            // A command-line tab focuses its inline prompt field instead of the SQL editor.
+            if let Some(input) = self.active_cli_input() {
+                input.update(cx, |input, cx| input.focus_state(window, cx));
                 self.query_focus_pending = false;
                 self.query_focus_attempts = 0;
             } else {
-                self.query_focus_attempts += 1;
-                cx.notify();
+                // Focus the editor itself so the caret is there and typing goes in. The editor is
+                // built on its first render, so a just-opened tab gets it on the next frame.
+                let editor = self
+                    .active_query
+                    .and_then(|index| self.query_editors.get(index).cloned().flatten());
+                let focused = editor
+                    .is_some_and(|editor| editor.update(cx, |editor, cx| editor.focus(window, cx)));
+                if focused || self.active_query.is_none() || self.query_focus_attempts >= 5 {
+                    if !focused {
+                        window.focus(&self.query_focus, cx);
+                    }
+                    self.query_focus_pending = false;
+                    self.query_focus_attempts = 0;
+                } else {
+                    self.query_focus_attempts += 1;
+                    cx.notify();
+                }
             }
         }
 
@@ -6369,6 +6535,10 @@ impl Render for AppView {
         // Build (once) the kit menu entities for an open context/tab menu before drawing them.
         self.sync_context_menu(window, cx);
         self.sync_tab_menu(window, cx);
+
+        if let Some(layer) = self.render_mcp_layer(cx) {
+            root = root.child(layer);
+        }
 
         if self.theme_menu_open {
             root = root.child(self.render_theme_menu(cx));

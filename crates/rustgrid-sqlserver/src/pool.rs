@@ -7,6 +7,8 @@ use std::sync::{
 };
 
 use bb8::ManageConnection;
+use std::time::Duration;
+
 use tiberius::{Client, Config, EncryptionLevel};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -20,6 +22,7 @@ pub(crate) struct ConnectionManager {
     config: Config,
     /// SQL run on every new pooled connection (session initialization).
     init_sql: String,
+    connect_timeout: Option<Duration>,
     /// Config that advertises `ENCRYPT_NOT_SUP` when `config` asks for the login-only TLS
     /// handshake. Set only while TLS/SSL is off: servers whose TLS is older than 1.2 (SQL Server
     /// 2008 R2 / 2012 without TLS 1.2 updates) cannot negotiate the login handshake with rustls
@@ -32,13 +35,23 @@ pub(crate) struct ConnectionManager {
 }
 
 impl ConnectionManager {
-    pub(crate) fn new(config: Config, init_sql: String, plaintext_login: Option<Config>) -> Self {
+    pub(crate) fn new(
+        config: Config,
+        init_sql: String,
+        connect_timeout: Option<Duration>,
+        plaintext_login: Option<Config>,
+    ) -> Self {
         Self {
             config,
             init_sql,
+            connect_timeout,
             plaintext_login,
             use_plaintext_login: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Option<Duration> {
+        self.connect_timeout
     }
 
     /// Open one connection with `config` and run the session initialization SQL.
@@ -298,7 +311,7 @@ mod tests {
         config.handshake_timeout(Some(Duration::from_secs(5)));
         let mut plaintext = config.clone();
         plaintext.encryption(EncryptionLevel::NotSupported);
-        let manager = ConnectionManager::new(config, String::new(), Some(plaintext));
+        let manager = ConnectionManager::new(config, String::new(), None, Some(plaintext));
 
         let error = tokio::time::timeout(Duration::from_secs(5), manager.connect())
             .await
@@ -351,5 +364,17 @@ mod tests {
         ] {
             assert_eq!(encryption_level(mode, true), encryption_level(mode, false));
         }
+    }
+}
+
+#[cfg(test)]
+mod connection_manager_tests {
+    use super::*;
+
+    #[test]
+    fn stores_the_profile_connect_timeout_for_direct_sessions() {
+        let timeout = Duration::from_secs(7);
+        let manager = ConnectionManager::new(Config::new(), String::new(), Some(timeout), None);
+        assert_eq!(manager.connect_timeout(), Some(timeout));
     }
 }

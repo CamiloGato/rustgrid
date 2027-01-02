@@ -1,13 +1,17 @@
+pub mod connection_string;
 mod secrets;
 pub mod transfer;
+pub mod workspaces;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use directories::ProjectDirs;
 use rustgrid_core::{ConnectionProfile, SavedBackup, SavedQuery, SavedTransfer};
 use serde::{Deserialize, Serialize};
+pub use workspaces::{Workspace, WorkspaceScript, WorkspacesFile};
 
 const CURRENT_VERSION: u32 = 3;
 /// Profiles written before this version carried the connection form's old pre-filled 30-second
@@ -15,7 +19,7 @@ const CURRENT_VERSION: u32 = 3;
 /// loading one drops that old default (a value the user chose differently is kept).
 const DROP_OLD_QUERY_TIMEOUT_BEFORE: u32 = 3;
 const PROFILES_FILE: &str = "connections.json";
-const SETTINGS_VERSION: u32 = 23;
+const SETTINGS_VERSION: u32 = 24;
 const SETTINGS_FILE: &str = "settings.json";
 /// The settings version that introduced 保留对象搜索 as a deliberate choice. Files written before
 /// it kept the old `false` default, so loading turns the switch on once; a file that version or
@@ -33,6 +37,9 @@ const DATABASES_VERSION: u32 = 1;
 const DATABASES_FILE: &str = "databases.json";
 const SESSION_FILE: &str = "session.json";
 const SESSION_VERSION: u32 = 1;
+const WORKSPACES_FILE: &str = "workspaces.json";
+/// 2: workspaces carry SSH settings, which an older version would drop on save.
+const WORKSPACES_VERSION: u32 = 2;
 /// The pointer kept in the OS configuration directory when the user data lives elsewhere. It
 /// cannot live in the data directory itself: the app has to find it before it can find anything
 /// else.
@@ -135,6 +142,9 @@ pub enum ConfigError {
     #[error("could not parse configuration: {0}")]
     Parse(#[from] serde_json::Error),
 
+    #[error("workspaces.json version {found} is newer than supported version {supported}")]
+    UnsupportedWorkspacesVersion { found: u32, supported: u32 },
+
     #[error("could not encrypt or decrypt stored credentials")]
     Crypto,
 
@@ -146,6 +156,9 @@ pub enum ConfigError {
 
     #[error("choose a directory outside the RustGrid configuration directory")]
     DataDirOutsideHome,
+
+    #[error("the new query folder must not be inside the current query folder")]
+    QueryDirNested,
 }
 
 pub type ConfigResult<T> = std::result::Result<T, ConfigError>;
@@ -156,6 +169,9 @@ pub struct ConfigStore {
     home: PathBuf,
     /// The directory holding the actual user data.
     root: PathBuf,
+    /// The configured query folder (`Some(None)`: the default one), read from the settings once.
+    /// The UI asks for it on every frame, so it must not parse `settings.json` each time.
+    queries_dir: Arc<RwLock<Option<Option<PathBuf>>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,38 +225,6 @@ impl LanguageSetting {
             LanguageSetting::Ru => "ru",
             LanguageSetting::Ja => "ja",
             LanguageSetting::Ko => "ko",
-        }
-    }
-}
-
-/// Where the updater reads its release manifest and downloads the archive from.
-///
-/// Both sources serve the same `latest.json` manifest; GitHub is the
-/// canonical release host, CNB (`cnb.cool`) its mirror for networks that cannot reach GitHub
-/// reliably. Stored in `settings.json` (`"github"` / `"cnb"`), chosen on 选项 → 关于.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum UpdateSource {
-    #[default]
-    #[serde(rename = "github")]
-    Github,
-    #[serde(rename = "cnb")]
-    Cnb,
-}
-
-impl UpdateSource {
-    /// The stored `settings.json` spelling.
-    pub fn value(self) -> &'static str {
-        match self {
-            UpdateSource::Github => "github",
-            UpdateSource::Cnb => "cnb",
-        }
-    }
-
-    /// The source for a stored `settings.json` value (anything unknown means GitHub).
-    pub fn from_value(value: &str) -> Self {
-        match value {
-            "cnb" => UpdateSource::Cnb,
-            _ => UpdateSource::Github,
         }
     }
 }
@@ -305,6 +289,8 @@ pub enum GroupEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SettingsFile {
     version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_sql_files: Vec<PathBuf>,
     #[serde(default)]
     theme: ThemeSetting,
     #[serde(default)]
@@ -316,12 +302,15 @@ struct SettingsFile {
     /// The remembered list layout per page, keyed by a stable page id (e.g. `"queries"`).
     #[serde(default)]
     view_modes: BTreeMap<String, String>,
+    /// Optional location for saved SQL documents. None uses `<data directory>/queries`.
+    #[serde(default)]
+    queries_dir: Option<PathBuf>,
     /// The SQL editor font family; empty means the built-in default.
     #[serde(default)]
     editor_font_family: String,
     /// The SQL editor font size in px.
     #[serde(default = "default_editor_font_size")]
-    editor_font_size: u32,
+    editor_font_size: f32,
     /// The navigation panel's (connection tree) font family; empty means the system default.
     #[serde(default)]
     nav_font_family: String,
@@ -388,6 +377,9 @@ struct SettingsFile {
     /// Whether the table designer's field list shows each column's default value (on by default).
     #[serde(default = "default_true")]
     designer_show_defaults: bool,
+    /// Group the connection tree's objects by schema (on by default).
+    #[serde(default = "default_true")]
+    tree_group_schemas: bool,
     /// Save a single changed cell as soon as the edit is left (on by default).
     #[serde(default = "default_true")]
     grid_auto_save: bool,
@@ -416,9 +408,9 @@ struct SettingsFile {
     /// Stop a script at its first failing statement (off: run the rest and report each).
     #[serde(default)]
     stop_on_error: bool,
-    /// Where the updater checks and downloads from (`"github"` or `"cnb"`).
+    /// The most rows one query result set may return (0: no limit).
     #[serde(default)]
-    update_source: UpdateSource,
+    query_row_limit: u32,
     /// The main window's last saved geometry, restored when `restore_session` is on; absent when
     /// never saved or startup restore is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,7 +425,7 @@ struct SettingsFile {
 }
 
 /// The default SQL editor font size, in px (VS Code's default `editor.fontSize`).
-pub const DEFAULT_EDITOR_FONT_SIZE: u32 = 14;
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
 
 /// The default font size of the navigation and main panels, in px (the app's own UI text size).
 pub const DEFAULT_NAV_FONT_SIZE: f32 = 12.5;
@@ -459,7 +451,7 @@ const LEGACY_RUN_SELECTED_DEFAULT: &str = "secondary-shift-r";
 /// command's keystrokes, so a migrated custom keystroke keeps it alongside.
 const LEGACY_RUN_SELECTED_ENTER: &str = "secondary-enter";
 
-fn default_editor_font_size() -> u32 {
+fn default_editor_font_size() -> f32 {
     DEFAULT_EDITOR_FONT_SIZE
 }
 
@@ -505,14 +497,17 @@ fn default_max_statements() -> u32 {
 
 #[derive(Debug, Clone)]
 pub struct AppSettings {
+    pub recent_sql_files: Vec<PathBuf>,
     pub theme: ThemeSetting,
     pub language: LanguageSetting,
     pub show_info_pane: bool,
     pub view_modes: BTreeMap<String, String>,
+    /// Optional location for saved SQL documents. None uses `<data directory>/queries`.
+    pub queries_dir: Option<PathBuf>,
     /// The SQL editor font family; empty means the built-in default.
     pub editor_font_family: String,
     /// The SQL editor font size in px.
-    pub editor_font_size: u32,
+    pub editor_font_size: f32,
     /// The navigation panel's font family; empty means the system default.
     pub nav_font_family: String,
     /// The navigation panel's font size in px.
@@ -555,6 +550,9 @@ pub struct AppSettings {
     pub grid_show_types: bool,
     /// Whether the table designer's field list shows each column's default value.
     pub designer_show_defaults: bool,
+    /// Whether the connection tree shows a schema level above each schema's objects (on), or lists
+    /// every schema's objects together under qualified names (off).
+    pub tree_group_schemas: bool,
     /// Whether a single changed cell is saved as soon as the edit is left (arrow keys, Enter,
     /// Tab, a click elsewhere). Off: every change waits for Save, like a multi-cell edit.
     pub grid_auto_save: bool,
@@ -577,9 +575,10 @@ pub struct AppSettings {
     pub max_statements_per_run: u32,
     /// Stop a script at its first failing statement (off: run the rest and report each).
     pub stop_on_error: bool,
-    /// Where the updater checks for and downloads a new release: GitHub (canonical) or CNB (the
-    /// mirror for networks that cannot reach GitHub reliably).
-    pub update_source: UpdateSource,
+    /// The most rows one query result set may return, applied to the query editor's runs (0: no
+    /// limit). The server is asked for that many rows where its dialect allows it, and anything
+    /// beyond the limit is dropped from the result.
+    pub query_row_limit: u32,
     /// The main window's last saved geometry, restored as part of 启动时恢复 (`restore_session`);
     /// `None` when never saved or startup restore is off.
     pub window_geometry: Option<WindowGeometry>,
@@ -588,10 +587,12 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            recent_sql_files: Vec::new(),
             theme: ThemeSetting::default(),
             language: LanguageSetting::default(),
             show_info_pane: false,
             view_modes: BTreeMap::new(),
+            queries_dir: None,
             editor_font_family: String::new(),
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             nav_font_family: String::new(),
@@ -615,6 +616,7 @@ impl Default for AppSettings {
             grid_show_comments: true,
             grid_show_types: true,
             designer_show_defaults: true,
+            tree_group_schemas: true,
             grid_auto_save: true,
             sync_hide_same: true,
             shortcuts: BTreeMap::new(),
@@ -623,7 +625,7 @@ impl Default for AppSettings {
             single_click_open: false,
             max_statements_per_run: DEFAULT_MAX_STATEMENTS,
             stop_on_error: false,
-            update_source: UpdateSource::default(),
+            query_row_limit: 0,
             window_geometry: None,
         }
     }
@@ -717,15 +719,26 @@ impl ConfigStore {
             }
         };
         let root = load_data_dir(&home).unwrap_or_else(|| home.clone());
-        Ok(Self { home, root })
+        Ok(Self::at(home, root))
     }
 
     /// A store rooted at `root`, for tests and tools that already know the directory.
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
+        Self::at(root.clone(), root)
+    }
+
+    fn at(home: PathBuf, root: PathBuf) -> Self {
         Self {
-            home: root.clone(),
+            home,
             root,
+            queries_dir: Arc::default(),
+        }
+    }
+
+    fn remember_queries_dir(&self, path: Option<PathBuf>) {
+        if let Ok(mut cached) = self.queries_dir.write() {
+            *cached = Some(path);
         }
     }
 
@@ -875,6 +888,147 @@ impl ConfigStore {
         self.root.join(SESSION_FILE)
     }
 
+    pub fn workspaces_path(&self) -> PathBuf {
+        self.root.join(WORKSPACES_FILE)
+    }
+
+    /// Load workspace definitions. Parse errors are returned to the caller so damaged data is
+    /// visible and cannot be mistaken for an empty configuration.
+    pub fn load_workspaces(&self) -> ConfigResult<WorkspacesFile> {
+        let path = self.workspaces_path();
+        if !path.exists() {
+            return Ok(WorkspacesFile::default());
+        }
+        let contents = fs::read_to_string(path)?;
+        let file: WorkspacesFile = serde_json::from_str(&contents)?;
+        if file.version > WORKSPACES_VERSION {
+            return Err(ConfigError::UnsupportedWorkspacesVersion {
+                found: file.version,
+                supported: WORKSPACES_VERSION,
+            });
+        }
+        Ok(file)
+    }
+
+    /// Save workspace definitions atomically. Refuse to replace an existing corrupt file so a
+    /// caller cannot silently erase workspaces after treating a failed load as empty.
+    pub fn save_workspaces(&self, file: &WorkspacesFile) -> ConfigResult<()> {
+        let path = self.workspaces_path();
+        if path.exists() {
+            let contents = fs::read_to_string(&path)?;
+            let existing: WorkspacesFile = serde_json::from_str(&contents)?;
+            if existing.version > WORKSPACES_VERSION {
+                return Err(ConfigError::UnsupportedWorkspacesVersion {
+                    found: existing.version,
+                    supported: WORKSPACES_VERSION,
+                });
+            }
+        }
+        fs::create_dir_all(&self.root)?;
+        let mut file = file.clone();
+        file.version = WORKSPACES_VERSION;
+        let contents = serde_json::to_string_pretty(&file)?;
+        let temporary = self.root.join(format!("{WORKSPACES_FILE}.tmp"));
+        fs::write(&temporary, contents)?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+
+    /// Remove a deleted connection from every workspace and persist the result.
+    pub fn remove_connection_from_workspaces(&self, connection_id: &str) -> ConfigResult<()> {
+        let mut file = self.load_workspaces()?;
+        let mut changed = false;
+        for workspace in &mut file.workspaces {
+            let before = workspace.connection_ids.len();
+            workspace.connection_ids.retain(|id| id != connection_id);
+            changed |= before != workspace.connection_ids.len();
+        }
+        if changed {
+            self.save_workspaces(&file)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_workspace_script(
+        &self,
+        workspace_id: &str,
+        script: WorkspaceScript,
+    ) -> ConfigResult<()> {
+        let mut file = self.load_workspaces()?;
+        let Some(workspace) = file
+            .workspaces
+            .iter_mut()
+            .find(|item| item.id == workspace_id)
+        else {
+            return Ok(());
+        };
+        if let Some(existing) = workspace
+            .scripts
+            .iter_mut()
+            .find(|item| item.name == script.name)
+        {
+            *existing = script;
+        } else {
+            workspace.scripts.push(script);
+        }
+        self.save_workspaces(&file)
+    }
+
+    pub fn rename_workspace_script(
+        &self,
+        workspace_id: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> ConfigResult<()> {
+        let mut file = self.load_workspaces()?;
+        let Some(workspace) = file
+            .workspaces
+            .iter_mut()
+            .find(|item| item.id == workspace_id)
+        else {
+            return Ok(());
+        };
+        if let Some(script) = workspace
+            .scripts
+            .iter_mut()
+            .find(|item| item.name == old_name)
+        {
+            script.name = new_name.to_string();
+            self.save_workspaces(&file)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_workspace_script(&self, workspace_id: &str, name: &str) -> ConfigResult<()> {
+        let mut file = self.load_workspaces()?;
+        let Some(workspace) = file
+            .workspaces
+            .iter_mut()
+            .find(|item| item.id == workspace_id)
+        else {
+            return Ok(());
+        };
+        let before = workspace.scripts.len();
+        workspace.scripts.retain(|item| item.name != name);
+        if before != workspace.scripts.len() {
+            self.save_workspaces(&file)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_workspace(&self, workspace_id: &str) -> ConfigResult<()> {
+        let mut file = self.load_workspaces()?;
+        let before = file.workspaces.len();
+        file.workspaces.retain(|item| item.id != workspace_id);
+        if file.active_workspace_id.as_deref() == Some(workspace_id) {
+            file.active_workspace_id = None;
+        }
+        if before != file.workspaces.len() {
+            self.save_workspaces(&file)?;
+        }
+        Ok(())
+    }
+
     /// The last saved workspace session; empty when there is none or it cannot be read (a damaged
     /// session must never stop the app from starting).
     pub fn load_session(&self) -> WorkspaceSession {
@@ -909,7 +1063,63 @@ impl ConfigStore {
     /// `<schema>/` segment when the query was saved while a schema was selected. A group query is
     /// filed under `<root>/queries/_groups/<group_id>/<name>.sql`.
     pub fn queries_dir(&self) -> PathBuf {
-        self.root.join(QUERIES_DIR)
+        let cached = self.queries_dir.read().ok().and_then(|dir| dir.clone());
+        let configured = cached.unwrap_or_else(|| {
+            let configured = self
+                .load_settings()
+                .ok()
+                .and_then(|settings| settings.queries_dir);
+            self.remember_queries_dir(configured.clone());
+            configured
+        });
+        configured.unwrap_or_else(|| self.root.join(QUERIES_DIR))
+    }
+
+    /// Copy the saved-query tree to another folder without replacing any existing file. Returns
+    /// `(copied, skipped)`; an error aborts the operation and leaves the configured location alone.
+    pub fn copy_queries_to(&self, destination: &Path) -> ConfigResult<(usize, usize)> {
+        fn copy_tree(
+            source: &Path,
+            destination: &Path,
+            copied: &mut usize,
+            skipped: &mut usize,
+        ) -> std::io::Result<()> {
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                let target = destination.join(entry.file_name());
+                if entry.file_type()?.is_dir() {
+                    fs::create_dir_all(&target)?;
+                    copy_tree(&entry.path(), &target, copied, skipped)?;
+                } else if entry.file_type()?.is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("sql"))
+                {
+                    if target.exists() {
+                        *skipped += 1;
+                    } else {
+                        fs::copy(entry.path(), target)?;
+                        *copied += 1;
+                    }
+                }
+            }
+            Ok(())
+        }
+        let source = self.queries_dir();
+        if !source.exists() {
+            return Ok((0, 0));
+        }
+        if destination == source {
+            return Ok((0, 0));
+        }
+        if destination.starts_with(&source) {
+            return Err(ConfigError::QueryDirNested);
+        }
+        fs::create_dir_all(destination)?;
+        let (mut copied, mut skipped) = (0, 0);
+        copy_tree(&source, destination, &mut copied, &mut skipped)?;
+        Ok((copied, skipped))
     }
 
     /// The file a saved query is written to. A `schema` files the query one level deeper. A group
@@ -943,37 +1153,75 @@ impl ConfigStore {
             .join(format!("{}.sql", sanitize_component(name)))
     }
 
+    pub fn workspace_queries_dir(&self, workspace_id: &str) -> PathBuf {
+        self.queries_dir()
+            .join("_workspaces")
+            .join(sanitize_component(workspace_id))
+    }
+
+    pub fn workspace_query_file_path(&self, workspace_id: &str, name: &str) -> PathBuf {
+        self.workspace_queries_dir(workspace_id)
+            .join(format!("{}.sql", sanitize_component(name)))
+    }
+
     /// Write (or overwrite) one saved query's `.sql` file.
     pub fn save_query_file(&self, query: &SavedQuery) -> ConfigResult<PathBuf> {
-        let path = match query.group_id {
-            Some(group_id) => self.group_query_file_path(group_id, &query.name),
-            None => self.query_file_path(
-                &query.connection_id,
-                &query.database,
-                query.schema.as_deref(),
-                &query.name,
-            ),
+        let path = if let Some(workspace_id) = query.workspace_id.as_deref() {
+            self.workspace_query_file_path(workspace_id, &query.name)
+        } else {
+            match query.group_id {
+                Some(group_id) => self.group_query_file_path(group_id, &query.name),
+                None => self.query_file_path(
+                    &query.connection_id,
+                    &query.database,
+                    query.schema.as_deref(),
+                    &query.name,
+                ),
+            }
         };
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         fs::write(&path, &query.sql)?;
+        if let Some(workspace_id) = query.workspace_id.as_deref() {
+            let file_name = path
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| query.name.clone());
+            self.set_workspace_script(
+                workspace_id,
+                WorkspaceScript {
+                    name: file_name,
+                    connection_id: (!query.connection_id.is_empty())
+                        .then(|| query.connection_id.clone()),
+                    database: (!query.database.is_empty()).then(|| query.database.clone()),
+                    schema: query.schema.clone(),
+                },
+            )?;
+        }
         Ok(path)
     }
 
     /// Remove one saved query's `.sql` file.
     pub fn delete_query_file(&self, query: &SavedQuery) -> ConfigResult<()> {
-        let path = match query.group_id {
-            Some(group_id) => self.group_query_file_path(group_id, &query.name),
-            None => self.query_file_path(
-                &query.connection_id,
-                &query.database,
-                query.schema.as_deref(),
-                &query.name,
-            ),
+        let path = if let Some(workspace_id) = query.workspace_id.as_deref() {
+            self.workspace_query_file_path(workspace_id, &query.name)
+        } else {
+            match query.group_id {
+                Some(group_id) => self.group_query_file_path(group_id, &query.name),
+                None => self.query_file_path(
+                    &query.connection_id,
+                    &query.database,
+                    query.schema.as_deref(),
+                    &query.name,
+                ),
+            }
         };
         if path.exists() {
             fs::remove_file(path)?;
+        }
+        if let Some(workspace_id) = query.workspace_id.as_deref() {
+            self.remove_workspace_script(workspace_id, &query.name)?;
         }
         Ok(())
     }
@@ -1039,10 +1287,12 @@ impl ConfigStore {
         let contents = fs::read_to_string(path)?;
         let file: SettingsFile = serde_json::from_str(&contents)?;
         Ok(AppSettings {
+            recent_sql_files: file.recent_sql_files,
             theme: file.theme,
             language: file.language,
             show_info_pane: file.show_info_pane,
             view_modes: file.view_modes,
+            queries_dir: file.queries_dir,
             editor_font_family: file.editor_font_family,
             editor_font_size: file.editor_font_size,
             nav_font_family: file.nav_font_family,
@@ -1066,6 +1316,7 @@ impl ConfigStore {
             grid_show_comments: file.grid_show_comments,
             grid_show_types: file.grid_show_types,
             designer_show_defaults: file.designer_show_defaults,
+            tree_group_schemas: file.tree_group_schemas,
             grid_auto_save: file.grid_auto_save,
             sync_hide_same: file.sync_hide_same,
             shortcuts: fold_legacy_shortcuts(
@@ -1079,7 +1330,7 @@ impl ConfigStore {
             single_click_open: file.single_click_open,
             max_statements_per_run: file.max_statements_per_run,
             stop_on_error: file.stop_on_error,
-            update_source: file.update_source,
+            query_row_limit: file.query_row_limit,
             window_geometry: file.window_geometry,
         })
     }
@@ -1088,10 +1339,12 @@ impl ConfigStore {
         fs::create_dir_all(&self.root)?;
         let file = SettingsFile {
             version: SETTINGS_VERSION,
+            recent_sql_files: settings.recent_sql_files.clone(),
             theme: settings.theme,
             language: settings.language,
             show_info_pane: settings.show_info_pane,
             view_modes: settings.view_modes.clone(),
+            queries_dir: settings.queries_dir.clone(),
             editor_font_family: settings.editor_font_family.clone(),
             editor_font_size: settings.editor_font_size,
             nav_font_family: settings.nav_font_family.clone(),
@@ -1115,6 +1368,7 @@ impl ConfigStore {
             grid_show_comments: settings.grid_show_comments,
             grid_show_types: settings.grid_show_types,
             designer_show_defaults: settings.designer_show_defaults,
+            tree_group_schemas: settings.tree_group_schemas,
             grid_auto_save: settings.grid_auto_save,
             sync_hide_same: settings.sync_hide_same,
             shortcuts: settings.shortcuts.clone(),
@@ -1123,13 +1377,14 @@ impl ConfigStore {
             single_click_open: settings.single_click_open,
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
-            update_source: settings.update_source,
+            query_row_limit: settings.query_row_limit,
             window_geometry: settings.window_geometry,
             run_shortcut: None,
             run_selected_shortcut: None,
         };
         let contents = serde_json::to_string_pretty(&file)?;
         fs::write(self.settings_path(), contents)?;
+        self.remember_queries_dir(settings.queries_dir.clone());
         Ok(())
     }
 
@@ -1283,10 +1538,7 @@ impl PendingDataDir {
     /// This runs on the caller's thread (the UI thread in the app), so no new edits can slip in
     /// between the reconcile and the pointer switch.
     pub fn finish(self) -> ConfigResult<ConfigStore> {
-        let store = ConfigStore {
-            home: self.home.clone(),
-            root: self.target.clone(),
-        };
+        let store = ConfigStore::at(self.home.clone(), self.target.clone());
         if self.same {
             store.record_data_dir(&self.target)?;
             return Ok(store);
@@ -1425,13 +1677,18 @@ fn reconcile_entry(
 
 /// Make a filesystem-safe path component from a connection id or database name.
 fn sanitize_component(value: &str) -> String {
-    value
+    let sanitized: String = value
         .chars()
         .map(|character| match character {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => character,
         })
-        .collect()
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "_".to_string()
+    } else {
+        sanitized
+    }
 }
 
 fn migrate(mut file: ProfilesFile) -> ProfilesFile {
@@ -1451,6 +1708,62 @@ fn migrate(mut file: ProfilesFile) -> ProfilesFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_folder_setting_round_trips_and_defaults_to_data_queries() {
+        let root =
+            std::env::temp_dir().join(format!("rustgrid-query-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = ConfigStore::with_root(&root);
+        assert_eq!(store.queries_dir(), root.join("queries"));
+        let settings = AppSettings {
+            queries_dir: Some(root.join("outside")),
+            ..Default::default()
+        };
+        store.save_settings(&settings).expect("save settings");
+        assert_eq!(
+            store.load_settings().expect("load settings").queries_dir,
+            settings.queries_dir
+        );
+        assert_eq!(store.queries_dir(), root.join("outside"));
+        assert_eq!(
+            ConfigStore::with_root(&root).queries_dir(),
+            root.join("outside")
+        );
+        assert_eq!(
+            store.query_file_path("c", "db", Some("schema"), "q"),
+            root.join("outside/c/db/schema/q.sql")
+        );
+        assert_eq!(
+            store.group_query_file_path(7, "q"),
+            root.join("outside/_groups/7/q.sql")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copying_query_tree_skips_existing_files_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("rustgrid-query-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = ConfigStore::with_root(&root);
+        let source = store.queries_dir();
+        fs::create_dir_all(source.join("c/db/schema")).expect("source dir");
+        fs::write(source.join("c/db/schema/a.sql"), "SELECT 1").expect("source query");
+        let destination = root.join("destination");
+        fs::create_dir_all(destination.join("c/db/schema")).expect("destination dir");
+        fs::write(destination.join("c/db/schema/a.sql"), "KEEP").expect("existing query");
+        fs::write(source.join("c/db/b.sql"), "SELECT 2").expect("source query 2");
+        assert_eq!(store.copy_queries_to(&destination).expect("copy"), (1, 1));
+        assert_eq!(
+            fs::read_to_string(destination.join("c/db/schema/a.sql")).unwrap(),
+            "KEEP"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("c/db/b.sql")).unwrap(),
+            "SELECT 2"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn keys(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -1629,19 +1942,39 @@ mod tests {
     }
 
     #[test]
-    fn update_source_defaults_to_github_and_keeps_a_saved_cnb_choice() {
-        // 关于's 更新源 is remembered in settings.json; a file written before the field loads as the
-        // canonical GitHub source instead of failing.
-        let older: SettingsFile = serde_json::from_str(r#"{ "version": 18 }"#).expect("parse v18");
-        assert_eq!(older.update_source, UpdateSource::Github);
+    fn query_row_limit_defaults_to_zero_and_round_trips() {
+        // 0 means no limit; an older file without the field loads as unrestricted.
+        let older: SettingsFile = serde_json::from_str(r#"{ "version": 22 }"#).expect("parse v22");
+        assert_eq!(older.query_row_limit, 0);
 
-        let chosen: SettingsFile =
-            serde_json::from_str(r#"{ "version": 19, "update_source": "cnb" }"#)
-                .expect("parse v19");
-        assert_eq!(chosen.update_source, UpdateSource::Cnb);
-        assert_eq!(chosen.update_source.value(), "cnb");
-        assert_eq!(UpdateSource::from_value("cnb"), UpdateSource::Cnb);
-        assert_eq!(UpdateSource::from_value("nonsense"), UpdateSource::Github);
+        let dir = temp_dir("query-row-limit");
+        let store = ConfigStore::with_root(&dir);
+        let settings = AppSettings {
+            query_row_limit: 500,
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).expect("save settings");
+        let loaded = store.load_settings().expect("load settings");
+        assert_eq!(loaded.query_row_limit, 500);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_sql_files_default_and_round_trip() {
+        let older: SettingsFile = serde_json::from_str(r#"{ "version": 23 }"#).unwrap();
+        assert!(older.recent_sql_files.is_empty());
+        let dir = temp_dir("recent-sql-files");
+        let store = ConfigStore::with_root(&dir);
+        let settings = AppSettings {
+            recent_sql_files: vec![PathBuf::from("first.sql"), PathBuf::from("second.sql")],
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(
+            store.load_settings().unwrap().recent_sql_files,
+            settings.recent_sql_files
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1686,6 +2019,28 @@ mod tests {
             serde_json::from_str(r#"{ "version": 22, "designer_show_defaults": false }"#)
                 .expect("parse v22");
         assert!(!chosen.designer_show_defaults);
+    }
+
+    #[test]
+    fn tree_group_schemas_defaults_on_and_keeps_a_saved_choice() {
+        // Older files without the field group objects by schema, as before.
+        let older: SettingsFile = serde_json::from_str(r#"{ "version": 23 }"#).expect("parse v23");
+        assert!(older.tree_group_schemas);
+
+        let chosen: SettingsFile =
+            serde_json::from_str(r#"{ "version": 24, "tree_group_schemas": false }"#)
+                .expect("parse v24");
+        assert!(!chosen.tree_group_schemas);
+
+        let dir = temp_dir("tree-group-schemas");
+        let store = ConfigStore::with_root(&dir);
+        let mut settings = AppSettings::default();
+        assert!(settings.tree_group_schemas);
+        settings.tree_group_schemas = false;
+        store.save_settings(&settings).expect("save settings");
+        let loaded = store.load_settings().expect("load settings");
+        assert!(!loaded.tree_group_schemas);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1842,5 +2197,128 @@ mod tests {
             Some("国际版")
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_file_round_trips_shared_connection_and_rejects_corrupt_overwrite() {
+        let root = std::env::temp_dir().join(format!("rustgrid-workspaces-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root");
+        let store = ConfigStore::at(root.clone(), root.join("data"));
+        let file = WorkspacesFile {
+            version: 0,
+            active_workspace_id: Some("one".into()),
+            workspaces: vec![
+                Workspace {
+                    id: "one".into(),
+                    name: "One".into(),
+                    connection_ids: keys(&["same"]),
+                    scripts: vec![WorkspaceScript {
+                        name: "remembered".into(),
+                        connection_id: Some("same".into()),
+                        database: Some("db".into()),
+                        schema: Some("schema".into()),
+                    }],
+                    ssh: None,
+                },
+                Workspace {
+                    id: "two".into(),
+                    name: "Two".into(),
+                    connection_ids: keys(&["same"]),
+                    scripts: vec![],
+                    ssh: None,
+                },
+            ],
+        };
+        store.save_workspaces(&file).expect("save workspaces");
+        let loaded = store.load_workspaces().expect("load workspaces");
+        assert_eq!(loaded.workspaces[0].connection_ids, keys(&["same"]));
+        assert_eq!(loaded.workspaces[1].connection_ids, keys(&["same"]));
+        store
+            .remove_connection_from_workspaces("same")
+            .expect("remove shared connection");
+        let loaded = store.load_workspaces().expect("reload");
+        assert!(
+            loaded
+                .workspaces
+                .iter()
+                .all(|workspace| workspace.connection_ids.is_empty())
+        );
+        assert_eq!(
+            loaded.workspaces[0].scripts[0].connection_id.as_deref(),
+            Some("same")
+        );
+        assert_eq!(
+            loaded.workspaces[0].scripts[0].database.as_deref(),
+            Some("db")
+        );
+        fs::write(store.workspaces_path(), "broken json").expect("corrupt file");
+        assert!(store.load_workspaces().is_err());
+        assert!(store.save_workspaces(&file).is_err());
+        assert_eq!(
+            fs::read_to_string(store.workspaces_path()).expect("preserved"),
+            "broken json"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn newer_workspace_file_is_not_downgraded_or_overwritten() {
+        let root = temp_dir("newer-workspaces");
+        let store = ConfigStore::with_root(&root);
+        fs::write(
+            store.workspaces_path(),
+            r#"{"version":999,"workspaces":[],"active_workspace_id":null}"#,
+        )
+        .expect("future file");
+        assert!(matches!(
+            store.load_workspaces(),
+            Err(ConfigError::UnsupportedWorkspacesVersion { found: 999, .. })
+        ));
+        assert!(matches!(
+            store.save_workspaces(&WorkspacesFile::default()),
+            Err(ConfigError::UnsupportedWorkspacesVersion { found: 999, .. })
+        ));
+        assert!(
+            fs::read_to_string(store.workspaces_path())
+                .expect("preserved")
+                .contains("999")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_query_path_sanitizes_traversal() {
+        let root = std::env::temp_dir().join("rustgrid-workspace-path");
+        let store = ConfigStore::with_root(root);
+        let path = store.workspace_query_file_path("../../outside", "../escape");
+        assert!(path.starts_with(store.queries_dir().join("_workspaces")));
+        assert!(!path.to_string_lossy().contains("/../"));
+    }
+
+    #[test]
+    fn deleting_workspace_metadata_does_not_delete_script_files() {
+        let root = temp_dir("workspace-delete-keeps-scripts");
+        let store = ConfigStore::with_root(&root);
+        let workspace = Workspace {
+            id: "keep-me".into(),
+            name: "Keep me".into(),
+            connection_ids: Vec::new(),
+            scripts: Vec::new(),
+            ssh: None,
+        };
+        store
+            .save_workspaces(&WorkspacesFile {
+                workspaces: vec![workspace],
+                ..WorkspacesFile::default()
+            })
+            .expect("save workspace");
+        let script = store.workspace_query_file_path("keep-me", "script");
+        fs::create_dir_all(script.parent().expect("script parent")).expect("script folder");
+        fs::write(&script, "select 1").expect("script file");
+        store.remove_workspace("keep-me").expect("remove workspace");
+        assert!(script.is_file());
+        assert!(store.load_workspaces().expect("load").workspaces.is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 }

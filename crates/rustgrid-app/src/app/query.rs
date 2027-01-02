@@ -1,4 +1,5 @@
 use super::backup::reveal_in_file_manager;
+use super::name_search::NameSearch;
 use super::*;
 
 /// The connection material a group run needs, snapshotted when Run is pressed (the group's live
@@ -11,6 +12,8 @@ struct GroupQueryJob {
     /// An already-open connection; otherwise the job connects with the saved password.
     existing: Option<Arc<dyn Connection>>,
     profile: Option<rustgrid_core::ConnectionProfile>,
+    /// Why there is no profile to connect with.
+    profile_error: Option<String>,
     password: Option<String>,
     driver: Option<Arc<dyn rustgrid_core::Driver>>,
     dialect: rustgrid_core::DriverDialect,
@@ -23,8 +26,44 @@ struct GroupQueryOutcome {
     result: Result<Vec<rustgrid_core::QueryResult>, String>,
 }
 
+/// Drop the rows beyond `limit` (0 = no limit) from a result set. Returns whether the limit was
+/// reached, so the 信息 tab can say the result was capped.
+fn cap_result_rows(result: &mut rustgrid_core::QueryResult, limit: u32) -> bool {
+    if limit == 0 || !result.has_result_set {
+        return false;
+    }
+    let limit = limit as usize;
+    if result.rows.len() > limit {
+        result.rows.truncate(limit);
+        return true;
+    }
+    result.rows.len() == limit
+}
+
+fn query_picker_matches(
+    file: &QueryFileInfo,
+    connection_id: Option<&str>,
+    database: &str,
+    group_id: Option<u64>,
+) -> bool {
+    if let Some(id) = group_id {
+        file.group_id == Some(id)
+    } else {
+        connection_id.is_some_and(|id| file.connection_id == id)
+            && file.group_id.is_none()
+            && file.database == database
+    }
+}
+
 impl AppView {
     pub(super) fn default_query_connection(&self, cx: &Context<'_, Self>) -> Option<usize> {
+        if let Some(workspace) = self.active_workspace() {
+            return workspace.connection_ids.iter().find_map(|id| {
+                self.connections
+                    .iter()
+                    .position(|node| &node.profile.id == id)
+            });
+        }
         // A database picked in the connection tree wins, even before its connection is connected.
         if let Some((connection_index, _)) = self.tree_selected_database(cx) {
             return Some(connection_index);
@@ -331,6 +370,7 @@ impl AppView {
         if index >= self.queries.len() {
             return;
         }
+        self.mcp.tab_closed(self.queries[index].id);
         let closing_active = self.active_query == Some(index);
         let active_id = self.active_grid_id(cx);
         let removed = self.queries.remove(index);
@@ -338,6 +378,7 @@ impl AppView {
         self.query_info_editors.remove(&removed.id);
         self.batch_error_editors.remove(&removed.id);
         self.sequence_inputs.remove(&removed.id);
+        self.cli_inputs.remove(&removed.id);
         let ddl_key = format!("sequence-ddl-{}", removed.id);
         self.preview_editors.remove(&ddl_key);
         self.preview_decorations.remove(&ddl_key);
@@ -791,6 +832,9 @@ impl AppView {
         {
             self.connect(connection_index, cx);
         }
+        if let Some(sql) = self.queries.get(index).map(|tab| tab.sql.clone()) {
+            self.on_query_editor_changed(index, &sql, cx);
+        }
         cx.notify();
     }
 
@@ -802,6 +846,11 @@ impl AppView {
             // The old schema may not exist in the new database.
             tab.schema = None;
         }
+        if let Some(index) = self.active_query
+            && let Some(sql) = self.queries.get(index).map(|tab| tab.sql.clone())
+        {
+            self.on_query_editor_changed(index, &sql, cx);
+        }
         cx.notify();
     }
 
@@ -810,6 +859,11 @@ impl AppView {
             && let Some(tab) = self.queries.get_mut(index)
         {
             tab.schema = Some(value.to_string());
+        }
+        if let Some(index) = self.active_query
+            && let Some(sql) = self.queries.get(index).map(|tab| tab.sql.clone())
+        {
+            self.on_query_editor_changed(index, &sql, cx);
         }
         cx.notify();
     }
@@ -949,6 +1003,7 @@ impl AppView {
         };
         let executable = statements.join(";\n");
         let stop_on_error = self.stop_on_error;
+        let row_limit = self.query_row_limit;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         if let Some(tab) = self.queries.get_mut(index) {
@@ -960,12 +1015,13 @@ impl AppView {
             tab.run_started = Some(std::time::Instant::now());
             tab.run_cancel = Some(cancel.clone());
             tab.skipped_statements = skipped;
+            tab.row_limit_hit = 0;
         }
-        let generation = self
+        let (tab_id, generation) = self
             .queries
             .get(index)
-            .map(|tab| tab.run_generation)
-            .unwrap_or(0);
+            .map(|tab| (tab.id, tab.run_generation))
+            .unwrap_or_default();
         cx.notify();
 
         let runtime = self.runtime.clone();
@@ -1009,13 +1065,18 @@ impl AppView {
                     statements = Vec::new().into_iter();
                 }
             }
+            let mut row_limit_hit = false;
             for statement in statements {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 let begun = std::time::Instant::now();
+                // Ask the server for at most `row_limit` rows where its dialect takes a limit
+                // clause; the result is capped below too, so this rewrite only saves transfer.
+                let sent = sql::limit_query_sql(&statement, dialect, row_limit)
+                    .unwrap_or_else(|| statement.clone());
                 let result = if let Some(active) = session.take() {
-                    let sql = statement.clone();
+                    let sql = sent;
                     match runtime
                         .spawn(async move {
                             let mut active = active;
@@ -1033,7 +1094,7 @@ impl AppView {
                 } else {
                     let connection = connection.clone();
                     let database = database.clone();
-                    let sql = statement.clone();
+                    let sql = sent;
                     match runtime
                         .spawn(async move {
                             connection
@@ -1047,6 +1108,14 @@ impl AppView {
                     }
                 };
                 let failed = result.is_err();
+                let result = result.map(|mut results| {
+                    for result in &mut results {
+                        if cap_result_rows(result, row_limit) {
+                            row_limit_hit = true;
+                        }
+                    }
+                    results
+                });
                 outcomes.push((statement, begun.elapsed(), result));
                 if failed && stop_on_error {
                     break;
@@ -1137,6 +1206,7 @@ impl AppView {
                                 result,
                                 editable,
                                 database: grid_database,
+                                schema: supports_schemas.then(|| tab_schema.clone()).flatten(),
                                 table: grid_table,
                             }),
                         });
@@ -1145,6 +1215,11 @@ impl AppView {
             }
 
             let _ = this.update(cx, |view, cx| {
+                // Tabs may have closed or opened since: the run belongs to its tab, not to an index.
+                let Some(index) = view.queries.iter().position(|tab| tab.id == tab_id) else {
+                    return;
+                };
+                view.mcp.run_finished(tab_id, generation, &entries, skipped);
                 view.apply_query_results(
                     index,
                     generation,
@@ -1152,6 +1227,7 @@ impl AppView {
                     executable,
                     elapsed,
                     Ok(entries),
+                    if row_limit_hit { row_limit } else { 0 },
                     cx,
                 );
             });
@@ -1260,6 +1336,7 @@ impl AppView {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let max_statements = self.max_statements_per_run as usize;
         let stop_on_error = self.stop_on_error;
+        let row_limit = self.query_row_limit;
         let runtime = self.runtime.clone();
 
         if let Some(tab) = self.queries.get_mut(index) {
@@ -1300,6 +1377,7 @@ impl AppView {
                     connection_id,
                     existing,
                     profile,
+                    profile_error,
                     password,
                     driver,
                     dialect,
@@ -1339,13 +1417,15 @@ impl AppView {
                         );
                     });
                     let Some(profile) = profile else {
+                        let message = profile_error
+                            .unwrap_or_else(|| t!("query.batch.connection_missing").to_string());
                         let _ = this.update(cx, |view, cx| {
                             view.batch_set_target_state(
                                 index,
                                 generation,
                                 target_index,
                                 BatchTargetState::Failed,
-                                Some(t!("query.batch.connection_missing").to_string()),
+                                Some(message),
                                 cx,
                             );
                         });
@@ -1375,7 +1455,9 @@ impl AppView {
                         settings: profile.settings.clone(),
                     };
                     let connected = runtime
-                        .spawn(async move { driver.connect(&config).await })
+                        .spawn(
+                            async move { rustgrid_remote::connect(driver.as_ref(), &config).await },
+                        )
                         .await;
                     match connected {
                         Ok(Ok(connection)) => {
@@ -1484,6 +1566,7 @@ impl AppView {
                 }
 
                 let mut outcomes: Vec<GroupQueryOutcome> = Vec::new();
+                let mut target_row_limit_hit = 0u32;
                 if let Some(error) = open_error {
                     // Report a failed session once, on the first statement, as the single-query
                     // path does, instead of repeating it for every statement.
@@ -1495,13 +1578,17 @@ impl AppView {
                         });
                     }
                 } else {
+                    let mut row_limit_hit = false;
                     for statement in statements {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         let begun = std::time::Instant::now();
+                        // Each target has its own dialect, so the limit clause is chosen for it.
+                        let sent = sql::limit_query_sql(&statement, dialect, row_limit)
+                            .unwrap_or_else(|| statement.clone());
                         let result = if let Some(active) = session.take() {
-                            let sql = statement.clone();
+                            let sql = sent;
                             match runtime
                                 .spawn(async move {
                                     let mut active = active;
@@ -1518,7 +1605,7 @@ impl AppView {
                             }
                         } else {
                             let connection = connection.clone();
-                            let sql = statement.clone();
+                            let sql = sent;
                             match runtime
                                 .spawn(
                                     async move { connection.execute_query_many(None, &sql).await },
@@ -1530,15 +1617,27 @@ impl AppView {
                             }
                         };
                         let failed = result.is_err();
+                        let result = match result {
+                            Ok(mut results) => {
+                                for result in &mut results {
+                                    if cap_result_rows(result, row_limit) {
+                                        row_limit_hit = true;
+                                    }
+                                }
+                                Ok(results)
+                            }
+                            Err(error) => Err(error.to_string()),
+                        };
                         outcomes.push(GroupQueryOutcome {
                             statement,
                             elapsed: begun.elapsed(),
-                            result: result.map_err(|error| error.to_string()),
+                            result,
                         });
                         if failed && stop_on_error {
                             break;
                         }
                     }
+                    target_row_limit_hit = if row_limit_hit { row_limit } else { 0 };
                 }
                 // Release the pinned connection on the Tokio runtime, not gpui's executor.
                 drop(session);
@@ -1554,6 +1653,7 @@ impl AppView {
                         target_elapsed,
                         outcomes,
                         skipped,
+                        target_row_limit_hit,
                         cx,
                     );
                 });
@@ -1588,6 +1688,7 @@ impl AppView {
                     connection_id: String::new(),
                     existing: None,
                     profile: None,
+                    profile_error: None,
                     password: None,
                     driver: None,
                     dialect: rustgrid_core::DriverDialect::default(),
@@ -1603,7 +1704,10 @@ impl AppView {
                     ConnectionStatus::Connected(connection) => Some(connection.clone()),
                     _ => None,
                 };
-                job.profile = Some(node.profile.clone());
+                match self.resolve_remote(node.profile.clone()) {
+                    Ok(profile) => job.profile = Some(profile),
+                    Err(message) => job.profile_error = Some(message),
+                }
                 job.password = node.password.clone();
                 job.driver = self.registry.get(&node.profile.driver);
                 job.dialect = self.driver_dialect(connection_index);
@@ -1667,6 +1771,7 @@ impl AppView {
                     target.elapsed = None;
                     target.active_result = 0;
                     target.skipped = 0;
+                    target.row_limit_hit = 0;
                 }
             }
         }
@@ -1690,6 +1795,7 @@ impl AppView {
         elapsed: std::time::Duration,
         outcomes: Vec<GroupQueryOutcome>,
         skipped: usize,
+        row_limit_hit: u32,
         cx: &mut Context<'_, Self>,
     ) {
         if self.queries.get(index).map(|tab| tab.run_generation) != Some(generation) {
@@ -1771,6 +1877,7 @@ impl AppView {
             target.results = results;
             target.active_result = active_result;
             target.skipped = skipped;
+            target.row_limit_hit = row_limit_hit;
             if tab.active_result == target_index + 1 {
                 let grid_id = target.active_grid_id();
                 tab.grid_id = grid_id;
@@ -1813,6 +1920,7 @@ impl AppView {
             // A query result is not a table, so there is no field layout to key on.
             connection_id: String::new(),
             database: String::new(),
+            schema: None,
             table: String::new(),
             is_view: false,
             key_status: None,
@@ -1889,6 +1997,7 @@ impl AppView {
             tab.active_result = 0;
             tab.grid_id = None;
             tab.result_error = error;
+            tab.row_limit_hit = 0;
         }
         self.active_grid = None;
         cx.notify();
@@ -1992,6 +2101,7 @@ impl AppView {
         sql: String,
         elapsed: std::time::Duration,
         result: Result<Vec<RunEntry>, Error>,
+        row_limit_hit: u32,
         cx: &mut Context<'_, Self>,
     ) {
         // A stopped (or superseded) run's late result must not overwrite the tab.
@@ -2059,6 +2169,7 @@ impl AppView {
                         result,
                         editable,
                         database,
+                        schema,
                         table,
                     } = plan;
                     let summary = QueryResultSummary {
@@ -2085,6 +2196,7 @@ impl AppView {
                             // A query result is not a table, so there is no field layout to key on.
                             connection_id: String::new(),
                             database,
+                            schema,
                             table,
                             is_view: false,
                             key_status: None,
@@ -2160,6 +2272,7 @@ impl AppView {
                     tab.grid_id = active_grid_id;
                     tab.last_sql = sql;
                     tab.last_elapsed = Some(elapsed);
+                    tab.row_limit_hit = row_limit_hit;
                 }
                 if self.active_query == Some(index) {
                     self.active_grid = active_grid_id.and_then(|id| {
@@ -2186,6 +2299,7 @@ impl AppView {
                     tab.result_error = Some(error.to_string());
                     tab.last_sql = sql;
                     tab.last_elapsed = Some(elapsed);
+                    tab.row_limit_hit = 0;
                 }
                 self.active_grid = active_id.and_then(|id| {
                     self.grids
@@ -2202,13 +2316,17 @@ impl AppView {
     }
 
     pub(super) fn stop_query(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(index) = self.active_query else {
-            return;
-        };
+        if let Some(index) = self.active_query {
+            self.stop_query_at(index, cx);
+        }
+    }
+
+    pub(super) fn stop_query_at(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         if let Some(tab) = self.queries.get_mut(index) {
             if !tab.running {
                 return;
             }
+            self.mcp.run_stopped(tab.id);
             // Invalidate the in-flight run so its late result is discarded (drivers have no
             // server-side cancel); the 信息 tab reports that the run was stopped.
             tab.run_generation = tab.run_generation.wrapping_add(1);
@@ -2230,6 +2348,44 @@ impl AppView {
                     }
                 }
             }
+        }
+        cx.notify();
+    }
+
+    /// Which snippets the query tab at `index` offers; the standard SQL ones without a connection.
+    pub(super) fn snippet_language(&self, index: usize) -> sql_snippets::SnippetLanguage {
+        let Some(connection) = self.queries.get(index).and_then(|tab| tab.connection_index) else {
+            return sql_snippets::SnippetLanguage::Sql(DriverDialect::Generic);
+        };
+        if self.driver_supports(connection, DriverCapability::KeyValue) {
+            sql_snippets::SnippetLanguage::KeyValue
+        } else if self.driver_supports(connection, DriverCapability::Documents) {
+            sql_snippets::SnippetLanguage::Documents
+        } else {
+            sql_snippets::SnippetLanguage::Sql(self.driver_dialect(connection))
+        }
+    }
+
+    /// Put a snippet in place of the selection as one undoable edit and select its first part.
+    pub(super) fn insert_snippet(
+        &mut self,
+        index: usize,
+        snippet: sql_snippets::Snippet,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let language = self.snippet_language(index);
+        if let Some(editor) = self.query_editors.get(index).cloned().flatten() {
+            // Deferred: the menu gives the focus back to where it was as it closes.
+            cx.defer_in(window, move |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.edit_lines(
+                        move |text, selection| Some(snippet.insertion(language, text, selection)),
+                        window,
+                        cx,
+                    );
+                });
+            });
         }
         cx.notify();
     }
@@ -2329,6 +2485,7 @@ impl AppView {
                 Err(error) => Err(Error::other(error)),
             };
             let _ = this.update(cx, |view, cx| {
+                let loaded = result.is_ok();
                 view.query_column_cache.borrow_mut().insert(
                     key,
                     match result {
@@ -2336,7 +2493,9 @@ impl AppView {
                         Err(_) => ColumnCacheEntry::Failed,
                     },
                 );
-                view.refresh_completion_catalog();
+                if loaded {
+                    view.refresh_completion_catalog(cx);
+                }
                 cx.notify();
             });
         })
@@ -2347,8 +2506,255 @@ impl AppView {
     // Saved queries: named SQL documents listed under the Queries main tab.
     // ------------------------------------------------------------------------------------------
 
-    /// Save the active editor tab: overwrite its file in place when it is already bound to one,
-    /// otherwise open the "save query" dialog pre-filled with its current name and save location.
+    fn internal_query_index(&self, path: &std::path::Path) -> Option<usize> {
+        self.query_files
+            .iter()
+            .position(|file| super::file_drop::same_path(&file.path, path))
+    }
+
+    pub(super) fn recent_sql_label(&self, path: &std::path::Path) -> String {
+        if let Some(file) = self
+            .internal_query_index(path)
+            .map(|index| &self.query_files[index])
+        {
+            let location = if let Some(group_id) = file.group_id {
+                let name = groups::find_group(&self.tree_layout, group_id)
+                    .map(|group| group.name.clone())
+                    .unwrap_or_else(|| group_id.to_string());
+                format!("{}: {name}", t!("query.batch.group"))
+            } else {
+                let mut parts = vec![self.query_connection_name(&file.connection_id)];
+                if !file.database.is_empty() {
+                    parts.push(file.database.clone());
+                }
+                if let Some(schema) = &file.schema {
+                    parts.push(schema.clone());
+                }
+                parts.join(" / ")
+            };
+            return format!("{} — {location}", file.name);
+        }
+        if let Ok(relative) = path.strip_prefix(self.config.queries_dir())
+            && let Some(name) = relative.file_name()
+        {
+            let parent = relative
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            return format!("{} — {}", name.to_string_lossy(), parent.display());
+        }
+        match (path.file_name(), path.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                format!("{} — {}", name.to_string_lossy(), parent.display())
+            }
+            _ => path.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub(super) fn open_recent_sql_file(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.refresh_query_files(cx);
+        if let Some(index) = self.internal_query_index(&path) {
+            self.open_saved_query(index, cx);
+        } else {
+            self.open_external_path(path, cx);
+        }
+    }
+
+    pub(super) fn begin_open_query(&mut self, cx: &mut Context<'_, Self>) {
+        self.refresh_query_files(cx);
+        let (mut connection, mut database) = self
+            .active_query
+            .and_then(|index| self.queries.get(index))
+            .map(|tab| {
+                let connection = tab
+                    .batch
+                    .as_ref()
+                    .map(|batch| format!("g:{}", batch.group_id))
+                    .or_else(|| tab.connection_index.map(|index| format!("c:{index}")))
+                    .unwrap_or_default();
+                (connection, tab.database.clone().unwrap_or_default())
+            })
+            .unwrap_or_default();
+        if connection.is_empty()
+            && let Some(index) = self.default_query_connection(cx)
+        {
+            connection = format!("c:{index}");
+            database = self.default_query_database(index, cx).unwrap_or_default();
+        }
+        let theme = self.theme;
+        if self.open_connection_combo.is_none() {
+            let weak = cx.weak_entity();
+            self.open_connection_combo = Some(cx.new(|cx| {
+                ComboBox::new(theme, Vec::new(), "", SAVE_DIALOG_COMBO_WIDTH, cx)
+                    .full_width()
+                    .on_select(Rc::new(move |value, _, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            if let Some(dialog) = app.open_query_dialog.as_mut() {
+                                dialog.connection = value.to_string();
+                                dialog.database.clear();
+                                dialog.query.clear();
+                                dialog.error = None;
+                            }
+                            cx.notify();
+                        });
+                    }))
+            }));
+        }
+        if self.open_database_combo.is_none() {
+            let weak = cx.weak_entity();
+            self.open_database_combo = Some(cx.new(|cx| {
+                ComboBox::new(theme, Vec::new(), "", SAVE_DIALOG_COMBO_WIDTH, cx)
+                    .full_width()
+                    .on_select(Rc::new(move |value, _, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            if let Some(dialog) = app.open_query_dialog.as_mut() {
+                                dialog.database = value.to_string();
+                                dialog.query.clear();
+                                dialog.error = None;
+                            }
+                            cx.notify();
+                        });
+                    }))
+            }));
+        }
+        if self.open_query_combo.is_none() {
+            let weak = cx.weak_entity();
+            self.open_query_combo = Some(cx.new(|cx| {
+                ComboBox::new(theme, Vec::new(), "", SAVE_DIALOG_COMBO_WIDTH, cx)
+                    .full_width()
+                    .on_select(Rc::new(move |value, _, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            if let Some(dialog) = app.open_query_dialog.as_mut() {
+                                dialog.query = value.to_string();
+                                dialog.error = None;
+                            }
+                            cx.notify();
+                        });
+                    }))
+            }));
+        }
+        self.open_query_dialog = Some(OpenQueryDialog {
+            connection,
+            database,
+            query: String::new(),
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn sync_open_query_combos(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(dialog) = self.open_query_dialog.as_ref() else {
+            return;
+        };
+        let connection = dialog.connection.clone();
+        let database = dialog.database.clone();
+        let selected = dialog.query.clone();
+        let mut connections: Vec<ComboOption> = self
+            .connections
+            .iter()
+            .enumerate()
+            .map(|(index, node)| ComboOption::new(format!("c:{index}"), node.profile.name.clone()))
+            .collect();
+        let groups: BTreeSet<u64> = self
+            .query_files
+            .iter()
+            .filter_map(|file| file.group_id)
+            .collect();
+        for id in groups {
+            let name = groups::find_group(&self.tree_layout, id)
+                .map(|group| group.name.clone())
+                .unwrap_or_else(|| id.to_string());
+            connections.push(ComboOption::new(format!("g:{id}"), name));
+        }
+        let connection_index = connection
+            .strip_prefix("c:")
+            .and_then(|value| value.parse::<usize>().ok());
+        let group_id = connection
+            .strip_prefix("g:")
+            .and_then(|value| value.parse::<u64>().ok());
+        let connection_id = connection_index
+            .and_then(|index| self.connections.get(index))
+            .map(|node| node.profile.id.as_str());
+        let mut databases: BTreeSet<String> = connection_index
+            .map(|index| {
+                self.save_database_options(index)
+                    .into_iter()
+                    .map(|option| option.value)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for file in &self.query_files {
+            if connection_id.is_some_and(|id| file.connection_id == id) && file.group_id.is_none() {
+                databases.insert(file.database.clone());
+            }
+        }
+        let queries: Vec<ComboOption> = self
+            .query_files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| query_picker_matches(file, connection_id, &database, group_id))
+            .map(|(index, file)| {
+                let label = file
+                    .schema
+                    .as_ref()
+                    .map(|schema| format!("{schema}.{}", file.name))
+                    .unwrap_or_else(|| file.name.clone());
+                ComboOption::new(index.to_string(), label)
+            })
+            .collect();
+        if let Some(combo) = self.open_connection_combo.clone() {
+            combo.update(cx, |combo, cx| {
+                combo.set_options(connections, cx);
+                combo.set_selected(connection.clone(), cx);
+                combo.set_placeholder(t!("info.connection").to_string(), cx);
+            });
+        }
+        if let Some(combo) = self.open_database_combo.clone() {
+            combo.update(cx, |combo, cx| {
+                combo.set_options(databases.into_iter().map(ComboOption::plain).collect(), cx);
+                combo.set_selected(database, cx);
+                combo.set_enabled(connection_index.is_some(), cx);
+                combo.set_placeholder(t!("query.schema").to_string(), cx);
+            });
+        }
+        if let Some(combo) = self.open_query_combo.clone() {
+            combo.update(cx, |combo, cx| {
+                combo.set_options(queries, cx);
+                combo.set_selected(selected, cx);
+                combo.set_placeholder(t!("query.open_query").to_string(), cx);
+            });
+        }
+    }
+
+    pub(super) fn cancel_open_query(&mut self, cx: &mut Context<'_, Self>) {
+        self.open_query_dialog = None;
+        cx.notify();
+    }
+
+    pub(super) fn submit_open_query(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(dialog) = self.open_query_dialog.as_ref() else {
+            return;
+        };
+        let Some(index) = dialog
+            .query
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index < self.query_files.len())
+        else {
+            if let Some(dialog) = self.open_query_dialog.as_mut() {
+                dialog.error = Some(t!("query.select_query").to_string());
+            }
+            cx.notify();
+            return;
+        };
+        self.cancel_open_query(cx);
+        self.open_saved_query(index, cx);
+    }
+
+    /// Internal saved queries overwrite in place; external files and new queries prompt.
     pub(super) fn begin_save_query(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(index) = self.active_query else {
             return;
@@ -2356,7 +2762,7 @@ impl AppView {
         let Some(tab) = self.queries.get(index) else {
             return;
         };
-        if !tab.is_dirty() {
+        if !tab.is_dirty() && (tab.saved_path.is_some() || tab.sql.trim().is_empty()) {
             self.toast(ToastKind::Info, t!("grid.no_changes").to_string(), cx);
             return;
         }
@@ -2367,14 +2773,14 @@ impl AppView {
         let tab_database = tab.database.clone();
         let tab_schema = tab.schema.clone();
 
-        // A tab already bound to a saved file overwrites it in place; only an unsaved tab (or one
-        // whose file disappeared, e.g. it was renamed or deleted from the list) asks for a location.
         if let Some(path) = saved_path {
-            if path.exists() {
+            if path.exists() && self.internal_query_index(&path).is_some() {
                 self.save_query_in_place(index, path, cx);
                 return;
             }
-            if let Some(tab) = self.queries.get_mut(index) {
+            if !path.exists()
+                && let Some(tab) = self.queries.get_mut(index)
+            {
                 tab.saved_path = None;
             }
         }
@@ -2383,18 +2789,49 @@ impl AppView {
         let (connection_index, database, schema) = if group_id.is_some() {
             (None, String::new(), None)
         } else {
-            let connection_index = tab_connection.or_else(|| self.default_query_connection(cx));
+            let workspace = self.active_workspace();
+            let workspace_connection = workspace.and_then(|workspace| {
+                workspace.connection_ids.iter().find_map(|id| {
+                    self.connections
+                        .iter()
+                        .position(|node| &node.profile.id == id)
+                })
+            });
+            let connection_index = if let Some(workspace) = workspace {
+                tab_connection
+                    .filter(|index| {
+                        self.connections.get(*index).is_some_and(|node| {
+                            workspace
+                                .connection_ids
+                                .iter()
+                                .any(|id| id == &node.profile.id)
+                        })
+                    })
+                    .or(workspace_connection)
+            } else {
+                tab_connection
+            }
+            .or_else(|| self.default_query_connection(cx));
+            let keep_tab_context = tab_connection == connection_index;
             let database = tab_database
+                .filter(|_| keep_tab_context)
                 .or_else(|| connection_index.and_then(|i| self.default_query_database(i, cx)))
                 .unwrap_or_default();
             // File the query under the schema its run target already selected, falling back to the
             // schema the tree/object pane currently points at for this database.
-            let schema = tab_schema.or_else(|| {
+            let schema = tab_schema.filter(|_| keep_tab_context).or_else(|| {
                 connection_index
                     .and_then(|index| self.default_query_schema(cx, index, Some(database.as_str())))
             });
             (connection_index, database, schema)
         };
+        let workspace_id = group_id
+            .is_none()
+            .then(|| {
+                self.active_workspace()
+                    .map(|workspace| workspace.id.clone())
+            })
+            .flatten();
 
         let theme = self.theme;
         let weak = cx.weak_entity();
@@ -2408,6 +2845,7 @@ impl AppView {
                     let _ = change.update(cx, |app, cx| {
                         if let Some(dialog) = app.save_query_dialog.as_mut() {
                             dialog.name = text.to_string();
+                            dialog.overwrite_confirmed = false;
                             dialog.error = None;
                         }
                         cx.notify();
@@ -2432,11 +2870,44 @@ impl AppView {
             name,
             connection_index,
             group_id,
+            workspace_id,
             database,
             schema,
+            overwrite_confirmed: false,
             error: None,
         });
         self.save_query_focus_pending = true;
+        cx.notify();
+    }
+
+    pub(super) fn begin_save_query_as(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(index) = self.active_query else {
+            return;
+        };
+        let Some(path) = self
+            .queries
+            .get_mut(index)
+            .and_then(|tab| tab.saved_path.take())
+        else {
+            self.begin_save_query(window, cx);
+            return;
+        };
+        self.begin_save_query(window, cx);
+        if let Some(tab) = self.queries.get_mut(index) {
+            tab.saved_path = Some(path);
+        }
+    }
+
+    pub(super) fn set_save_query_workspace(
+        &mut self,
+        workspace_id: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(dialog) = self.save_query_dialog.as_mut() {
+            dialog.workspace_id = workspace_id;
+            dialog.overwrite_confirmed = false;
+            dialog.error = None;
+        }
         cx.notify();
     }
 
@@ -2447,9 +2918,9 @@ impl AppView {
         tab_index: usize,
         path: std::path::PathBuf,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let Some(sql) = self.queries.get(tab_index).map(|tab| tab.sql.clone()) else {
-            return;
+            return false;
         };
         let saved_name = self
             .queries
@@ -2463,14 +2934,22 @@ impl AppView {
         if let Some(dir) = path.parent()
             && let Err(error) = std::fs::create_dir_all(dir)
         {
-            self.error_dialog = Some(error.to_string());
-            cx.notify();
-            return;
+            if self.save_query_dialog.is_some() {
+                self.save_query_error(error.to_string(), cx);
+            } else {
+                self.error_dialog = Some(error.to_string());
+                cx.notify();
+            }
+            return false;
         }
         if let Err(error) = std::fs::write(&path, sql) {
-            self.error_dialog = Some(error.to_string());
-            cx.notify();
-            return;
+            if self.save_query_dialog.is_some() {
+                self.save_query_error(error.to_string(), cx);
+            } else {
+                self.error_dialog = Some(error.to_string());
+                cx.notify();
+            }
+            return false;
         }
         if let Some(tab) = self.queries.get_mut(tab_index) {
             tab.baseline = tab.sql.clone();
@@ -2486,6 +2965,66 @@ impl AppView {
             cx,
         );
         cx.notify();
+        true
+    }
+
+    pub(super) fn save_query_locally(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(dialog) = self.save_query_dialog.as_ref() else {
+            return;
+        };
+        let Some(tab_id) = self.queries.get(dialog.tab_index).map(|tab| tab.id) else {
+            return;
+        };
+        let name = dialog.name.trim().to_string();
+        let file_name = if name.is_empty() {
+            "query.sql".to_string()
+        } else if name.to_ascii_lowercase().ends_with(".sql") {
+            name
+        } else {
+            format!("{name}.sql")
+        };
+        let previous_path = self.queries[dialog.tab_index].saved_path.clone();
+        let title = t!("query.save_local").to_string();
+        cx.spawn(async move |this, cx| {
+            let mut picker = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .set_file_name(file_name)
+                .add_filter("SQL", &["sql"]);
+            if let Some(parent) = previous_path.as_ref().and_then(|path| path.parent()) {
+                picker = picker.set_directory(parent);
+            }
+            let Some(handle) = picker.save_file().await else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let _ = this.update(cx, |app, cx| {
+                if !app.save_query_dialog.as_ref().is_some_and(|dialog| {
+                    app.queries
+                        .get(dialog.tab_index)
+                        .is_some_and(|tab| tab.id == tab_id)
+                }) {
+                    return;
+                }
+                let Some(index) = app.queries.iter().position(|tab| tab.id == tab_id) else {
+                    return;
+                };
+                if !super::file_drop::has_sql_extension(&path) {
+                    app.save_query_error(t!("query.sql_extension_required").to_string(), cx);
+                    return;
+                }
+                if app.save_query_in_place(index, path.clone(), cx) {
+                    if let Some(tab) = app.queries.get_mut(index) {
+                        tab.name = path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned());
+                        tab.saved_path = Some(path.clone());
+                    }
+                    app.remember_sql_file(path);
+                    app.cancel_save_query(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Create the save dialog's connection and database pickers once.
@@ -2529,6 +3068,23 @@ impl AppView {
                 combo.set_icon("icons/database.svg", theme.icon_database, cx);
             });
             self.save_database_combo = Some(combo);
+        }
+        if self.save_schema_combo.is_none() {
+            let weak = cx.weak_entity();
+            let combo = cx.new(|cx| {
+                ComboBox::new(
+                    theme,
+                    Vec::new(),
+                    String::new(),
+                    SAVE_DIALOG_COMBO_WIDTH,
+                    cx,
+                )
+                .on_select(Rc::new(move |value, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| app.save_schema_selected(value, cx));
+                }))
+                .full_width()
+            });
+            self.save_schema_combo = Some(combo);
         }
     }
 
@@ -2613,9 +3169,70 @@ impl AppView {
                 combo.set_options(database_options, cx);
                 combo.set_placeholder(database_placeholder, cx);
                 combo.set_enabled(connection_index.is_some(), cx);
-                combo.set_selected(database, cx);
+                combo.set_selected(database.clone(), cx);
             });
         }
+        let schema_options = self.save_schema_options(connection_index, &database);
+        if let Some(combo) = self.save_schema_combo.clone() {
+            combo.update(cx, |combo, cx| {
+                combo.set_options(schema_options, cx);
+                combo.set_placeholder(t!("query.save.database_level").to_string(), cx);
+                combo.set_enabled(connection_index.is_some(), cx);
+                combo.set_selected(dialog.schema.clone().unwrap_or_default(), cx);
+            });
+        }
+    }
+
+    fn save_schema_options(
+        &self,
+        connection_index: Option<usize>,
+        database: &str,
+    ) -> Vec<ComboOption> {
+        let Some(connection_index) = connection_index else {
+            return Vec::new();
+        };
+        let Some(node) = self.connections.get(connection_index) else {
+            return Vec::new();
+        };
+        let connection_id = &node.profile.id;
+        let mut schemas = self
+            .query_files
+            .iter()
+            .filter(|file| file.connection_id == *connection_id && file.database == database)
+            .filter_map(|file| file.schema.clone())
+            .collect::<BTreeSet<_>>();
+        if let Loadable::Loaded(databases) = &node.databases
+            && let Some(database) = databases.iter().find(|node| node.name == database)
+            && let Some(Loadable::Loaded(loaded)) = &database.schemas
+        {
+            schemas.extend(loaded.iter().cloned());
+        }
+        if let Some(schema) = self
+            .save_query_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.schema.clone())
+        {
+            schemas.insert(schema);
+        }
+        let mut options = vec![ComboOption::new(
+            String::new(),
+            t!("query.save.database_level").to_string(),
+        )];
+        options.extend(
+            schemas
+                .into_iter()
+                .map(|schema| ComboOption::new(schema.clone(), schema)),
+        );
+        options
+    }
+
+    pub(super) fn save_schema_selected(&mut self, value: &str, cx: &mut Context<'_, Self>) {
+        if let Some(dialog) = self.save_query_dialog.as_mut() {
+            dialog.schema = (!value.is_empty()).then(|| value.to_string());
+            dialog.overwrite_confirmed = false;
+            dialog.error = None;
+        }
+        cx.notify();
     }
 
     /// The user picked a connection: keep the database when it still exists, else reset it to the
@@ -2632,7 +3249,12 @@ impl AppView {
             .filter(|database| options.iter().any(|option| &option.value == database));
         if let Some(dialog) = self.save_query_dialog.as_mut() {
             let keep = options.iter().any(|option| option.value == dialog.database);
+            let connection_changed = dialog.connection_index != Some(connection_index);
             dialog.connection_index = Some(connection_index);
+            dialog.overwrite_confirmed = false;
+            if connection_changed || !keep {
+                dialog.schema = None;
+            }
             if !keep {
                 dialog.database = default.unwrap_or_default();
                 // The schema belonged to the previous database.
@@ -2649,6 +3271,7 @@ impl AppView {
                 dialog.schema = None;
             }
             dialog.database = value.to_string();
+            dialog.overwrite_confirmed = false;
             dialog.error = None;
         }
         cx.notify();
@@ -2667,11 +3290,44 @@ impl AppView {
         let name = dialog.name.trim().to_string();
         let tab_index = dialog.tab_index;
         let connection_index = dialog.connection_index;
+        let workspace_id = dialog.workspace_id.clone();
         let database = dialog.database.clone();
         let schema = dialog.schema.clone();
 
         if name.is_empty() {
             self.save_query_error(t!("query.name_required").to_string(), cx);
+            return;
+        }
+        let destination = if let Some(group_id) = dialog.group_id {
+            Some(self.config.group_query_file_path(group_id, &name))
+        } else if let Some(workspace_id) = dialog.workspace_id.as_deref() {
+            Some(self.config.workspace_query_file_path(workspace_id, &name))
+        } else {
+            connection_index
+                .and_then(|index| self.connections.get(index))
+                .filter(|_| !database.is_empty())
+                .map(|node| {
+                    self.config.query_file_path(
+                        &node.profile.id,
+                        &database,
+                        schema.as_deref(),
+                        &name,
+                    )
+                })
+        };
+        let currently_bound = self
+            .queries
+            .get(tab_index)
+            .and_then(|tab| tab.saved_path.as_ref());
+        if let Some(destination) = destination.filter(|path| path.exists())
+            && currently_bound != Some(&destination)
+            && !dialog.overwrite_confirmed
+        {
+            if let Some(dialog) = self.save_query_dialog.as_mut() {
+                dialog.overwrite_confirmed = true;
+                dialog.error = Some(t!("query.overwrite_confirm").to_string());
+            }
+            cx.notify();
             return;
         }
         if let Some(group_id) = dialog.group_id {
@@ -2684,6 +3340,7 @@ impl AppView {
                 sql,
                 connection_id: String::new(),
                 group_id: Some(group_id),
+                workspace_id: None,
                 database: String::new(),
                 schema: None,
             };
@@ -2714,15 +3371,16 @@ impl AppView {
             cx.notify();
             return;
         }
-        let Some(connection_id) = connection_index
+        let connection_id = connection_index
             .and_then(|index| self.connections.get(index))
             .map(|node| node.profile.id.clone())
-        else {
+            .unwrap_or_default();
+        if workspace_id.is_none() && connection_id.is_empty() {
             self.save_query_error(t!("query.no_location").to_string(), cx);
             return;
-        };
+        }
         // A saved query always belongs to a database, so the location is not complete without one.
-        if database.is_empty() {
+        if workspace_id.is_none() && database.is_empty() {
             self.save_query_error(t!("query.no_database").to_string(), cx);
             return;
         }
@@ -2736,6 +3394,7 @@ impl AppView {
             sql,
             connection_id,
             group_id: None,
+            workspace_id,
             database: database.clone(),
             schema: schema.clone(),
         };
@@ -2757,7 +3416,7 @@ impl AppView {
         }
 
         if let Some(tab) = self.queries.get_mut(tab_index) {
-            tab.name = Some(name);
+            tab.name = Some(name.clone());
             // Bind the tab to the file it was just written to, so the next Save overwrites this
             // exact file instead of re-asking for a name and location.
             tab.saved_path = Some(saved_path);
@@ -2804,6 +3463,10 @@ impl AppView {
     /// Rescan the query directory tree for `.sql` files.
     pub(super) fn refresh_query_files(&mut self, cx: &mut Context<'_, Self>) {
         self.query_files = scan_query_files(&self.config);
+        self.queries_dir_missing = self
+            .queries_dir
+            .as_ref()
+            .is_some_and(|path| std::fs::read_dir(path).is_err());
         self.prune_query_selection();
         self.clamp_query_selection();
         cx.notify();
@@ -2921,26 +3584,53 @@ impl AppView {
         cx.notify();
     }
 
+    /// The name shown for whatever owns a saved query: its connection, or the group a group query
+    /// belongs to. A file whose owner was deleted keeps the folder name, so it stays findable.
+    pub(super) fn query_owner_label(&self, file: &QueryFileInfo) -> String {
+        if let Some(group_id) = file.group_id {
+            return self
+                .group(group_id)
+                .map_or_else(|| format!("#{group_id}"), |group| group.name.clone());
+        }
+        let connection = self
+            .connections
+            .iter()
+            .find(|node| node.profile.id == file.connection_id)
+            .map_or_else(
+                || file.connection_id.clone(),
+                |node| node.profile.name.clone(),
+            );
+        // Among every query, a workspace's script is told apart from the regular file it may be a
+        // copy of.
+        let workspace = file
+            .workspace_id
+            .as_deref()
+            .filter(|id| self.workspaces.active_workspace_id.as_deref() != Some(*id))
+            .and_then(|id| self.workspaces.workspaces.iter().find(|item| item.id == id));
+        match workspace {
+            Some(workspace) if connection.is_empty() => workspace.name.clone(),
+            Some(workspace) => format!("{connection} · {}", workspace.name),
+            None => connection,
+        }
+    }
+
     /// The scope the Queries tab is filtered to, taken from the connection tree's selection:
     /// `(connection_id, database, schema)`, where `schema` is `Some` when a schema's Queries
-    /// category is selected. Like backups, queries only resolve when the connection is open and
-    /// the database is opened.
+    /// category is selected. Query files do not depend on a live connection.
     pub(super) fn query_scope(&self, cx: &App) -> Option<(String, String, Option<String>)> {
         let selected = self.tree_pane.read(cx).selected.clone()?;
         let (connection_index, database_index, _) = parse_tree_scope(&selected)?;
         let schema = self.tree_selection_schema(connection_index, database_index, cx);
         let node = self.connections.get(connection_index)?;
-        if !matches!(node.status, ConnectionStatus::Connected(_)) {
-            return None;
-        }
-        let Loadable::Loaded(databases) = &node.databases else {
-            return None;
-        };
-        let database = databases.get(database_index)?;
-        if !database.opened {
-            return None;
-        }
-        Some((node.profile.id.clone(), database.name.clone(), schema))
+        let database = match &node.databases {
+            Loadable::Loaded(databases) => databases.get(database_index).map(|db| db.name.clone()),
+            _ => self
+                .database_cache
+                .get(&node.profile.id)?
+                .get(database_index)
+                .cloned(),
+        }?;
+        Some((node.profile.id.clone(), database, schema))
     }
 
     /// Whether the Queries list has a scope to draw for the tree's current selection: a database
@@ -2948,9 +3638,8 @@ impl AppView {
     /// no connection/database scope of its own, so the list must not be hidden by `query_scope`
     /// alone.
     pub(super) fn query_list_active(&self, cx: &App) -> bool {
-        self.query_scope(cx).is_some()
-            || self.single_selected_group(cx).is_some()
-            || self.selected_connection_group(cx).is_some()
+        let _ = cx;
+        true
     }
 
     /// The parent group of the connection row selected in the tree, if any. Used to show a group's
@@ -2967,6 +3656,15 @@ impl AppView {
     /// A selected group shows the queries saved for that group; a member connection shows its
     /// group's queries when no database scope is active.
     pub(super) fn visible_query_files(&self, cx: &App) -> Vec<usize> {
+        if let Some(workspace) = self.active_workspace() {
+            return self
+                .query_files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| file.workspace_id.as_deref() == Some(workspace.id.as_str()))
+                .map(|(index, _)| index)
+                .collect();
+        }
         if let Some(group_id) = self.single_selected_group(cx) {
             return self
                 .query_files
@@ -2989,13 +3687,25 @@ impl AppView {
                 .map(|(index, _)| index)
                 .collect();
         }
-        let Some(group_id) = self.selected_connection_group(cx) else {
-            return Vec::new();
-        };
+        if let Some(selected) = self.tree_pane.read(cx).selected.as_deref()
+            && let Some(index) = selected
+                .strip_prefix("conn-")
+                .and_then(|value| value.parse::<usize>().ok())
+            && let Some(node) = self.connections.get(index)
+        {
+            let connection_id = &node.profile.id;
+            let group_id = groups::group_of_connection(&self.tree_layout, connection_id);
+            return self
+                .query_files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| query_in_connection_scope(file, connection_id, group_id))
+                .map(|(index, _)| index)
+                .collect();
+        }
         self.query_files
             .iter()
             .enumerate()
-            .filter(|(_, file)| file.group_id == Some(group_id))
             .map(|(index, _)| index)
             .collect()
     }
@@ -3003,16 +3713,21 @@ impl AppView {
     /// The in-scope query files filtered by `search`, ordered by the Queries 详细列表's current
     /// sort. Returns indices into `query_files`.
     pub(super) fn sorted_visible_query_files(&self, cx: &App, search: &str) -> Vec<usize> {
-        let needle = search.trim().to_lowercase();
+        let search = NameSearch::new(search);
         let mut indices: Vec<usize> = self
             .visible_query_files(cx)
             .into_iter()
             .filter(|index| {
-                needle.is_empty()
-                    || self.query_files[*index]
-                        .name
-                        .to_lowercase()
-                        .contains(&needle)
+                let file = &self.query_files[*index];
+                let connection = self.query_owner_label(file);
+                [
+                    file.name.as_str(),
+                    connection.as_str(),
+                    file.database.as_str(),
+                    file.schema.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|value| search.matches(value))
             })
             .collect();
         let sort = self.query_sort;
@@ -3021,6 +3736,20 @@ impl AppView {
             let right = &self.query_files[b];
             let ordering = match sort.column {
                 QuerySortColumn::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                QuerySortColumn::Connection => self
+                    .query_owner_label(left)
+                    .to_lowercase()
+                    .cmp(&self.query_owner_label(right).to_lowercase()),
+                QuerySortColumn::Database => left
+                    .database
+                    .to_lowercase()
+                    .cmp(&right.database.to_lowercase()),
+                QuerySortColumn::Schema => left
+                    .schema
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .cmp(&right.schema.as_deref().unwrap_or("").to_lowercase()),
                 QuerySortColumn::Modified => left.modified.cmp(&right.modified),
                 QuerySortColumn::Size => left.size.cmp(&right.size),
             };
@@ -3059,17 +3788,19 @@ impl AppView {
         let name = file.name.clone();
         let saved_path = file.path.clone();
         let schema = file.schema.clone();
+        let workspace_id = file.workspace_id.clone();
         let Ok(sql) = std::fs::read_to_string(&file.path) else {
             self.error_dialog = Some(t!("query.read_failed", name = name).to_string());
             cx.notify();
             return;
         };
-        if let Some(group_id) = file.group_id {
+        let group_id = file.group_id;
+        self.remember_sql_file(saved_path.clone());
+        if let Some(group_id) = group_id {
             let existing = self.queries.iter().position(|tab| {
-                tab.batch
-                    .as_ref()
-                    .is_some_and(|batch| batch.group_id == group_id)
-                    && tab.name.as_deref() == Some(name.as_str())
+                tab.saved_path
+                    .as_deref()
+                    .is_some_and(|path| super::file_drop::same_path(path, &saved_path))
             });
             if let Some(existing) = existing {
                 self.activate_query(existing, cx);
@@ -3092,20 +3823,36 @@ impl AppView {
             cx.notify();
             return;
         }
-        let connection_index = self
+        let mut connection_index = self
             .connections
             .iter()
             .position(|node| node.profile.id == connection_id);
+        if let Some(workspace_id) = workspace_id.as_deref()
+            && !connection_id.is_empty()
+            && !self.workspaces.workspaces.iter().any(|workspace| {
+                workspace.id == workspace_id
+                    && workspace
+                        .connection_ids
+                        .iter()
+                        .any(|id| id == &connection_id)
+            })
+        {
+            connection_index = None;
+        }
+        let workspace_unbound =
+            workspace_id.is_some() && !connection_id.is_empty() && connection_index.is_none();
         let database_option = (!database.is_empty()).then_some(database);
 
         let existing = self.queries.iter().position(|tab| {
-            tab.name.as_deref() == Some(name.as_str())
-                && tab.connection_index == connection_index
-                && tab.database.as_deref() == database_option.as_deref()
-                && tab.schema == schema
+            tab.saved_path
+                .as_deref()
+                .is_some_and(|path| super::file_drop::same_path(path, &saved_path))
         });
         if let Some(existing) = existing {
             self.activate_query(existing, cx);
+            if workspace_unbound {
+                self.error_dialog = Some(t!("workspace.script_unbound", name = name).to_string());
+            }
             return;
         }
 
@@ -3115,7 +3862,7 @@ impl AppView {
         {
             tab.sql = sql;
             tab.baseline = tab.sql.clone();
-            tab.name = Some(name);
+            tab.name = Some(name.clone());
             tab.saved_path = Some(saved_path);
             tab.caret = tab.sql.len();
             tab.anchor = tab.caret;
@@ -3132,6 +3879,9 @@ impl AppView {
             )
         {
             self.connect(connection_index, cx);
+        }
+        if workspace_unbound {
+            self.error_dialog = Some(t!("workspace.script_unbound", name = name).to_string());
         }
         cx.notify();
     }
@@ -3201,6 +3951,7 @@ impl AppView {
                 sql: String::new(),
                 connection_id: file.connection_id.clone(),
                 group_id: file.group_id,
+                workspace_id: file.workspace_id.clone(),
                 database: file.database.clone(),
                 schema: file.schema.clone(),
             };
@@ -3222,6 +3973,7 @@ impl AppView {
             sql: String::new(),
             connection_id: file.connection_id.clone(),
             group_id: file.group_id,
+            workspace_id: file.workspace_id.clone(),
             database: file.database.clone(),
             schema: file.schema.clone(),
         };
@@ -3242,6 +3994,54 @@ impl AppView {
             name: file.name.clone(),
             path: file.path.clone(),
         });
+    }
+
+    pub(super) fn add_query_file_to_workspace(
+        &mut self,
+        index: usize,
+        workspace_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(file) = self.query_files.get(index) else {
+            return;
+        };
+        let path = file.path.clone();
+        let old_name = file.name.clone();
+        let connection_id = file.connection_id.clone();
+        let database = file.database.clone();
+        let schema = file.schema.clone();
+        let sql = match std::fs::read_to_string(&path) {
+            Ok(sql) => sql,
+            Err(error) => {
+                self.error_dialog = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let mut name = old_name.clone();
+        let mut suffix = 2;
+        while self
+            .config
+            .workspace_query_file_path(workspace_id, &name)
+            .exists()
+        {
+            name = format!("{} ({suffix})", old_name);
+            suffix += 1;
+        }
+        let query = SavedQuery {
+            name,
+            sql,
+            connection_id,
+            group_id: None,
+            workspace_id: Some(workspace_id.to_string()),
+            database,
+            schema,
+        };
+        match self.config.save_query_file(&query) {
+            Ok(_) => self.refresh_query_files(cx),
+            Err(error) => self.error_dialog = Some(error.to_string()),
+        }
+        cx.notify();
     }
 
     /// Paste the copied query file into the current scope: a group's folder when a group is
@@ -3387,9 +4187,13 @@ impl AppView {
         let old_path = file.path.clone();
         let connection_id = file.connection_id.clone();
         let group_id = file.group_id;
+        let workspace_id = file.workspace_id.clone();
         let database = file.database.clone();
         let schema = file.schema.clone();
-        let new_path = if let Some(group_id) = group_id {
+        let new_path = if let Some(workspace_id) = workspace_id.as_deref() {
+            self.config
+                .workspace_query_file_path(workspace_id, &new_name)
+        } else if let Some(group_id) = group_id {
             self.config.group_query_file_path(group_id, &new_name)
         } else {
             self.config
@@ -3400,8 +4204,33 @@ impl AppView {
             cx.notify();
             return;
         }
-        match std::fs::rename(&old_path, &new_path) {
+        let rename_result = if workspace_id.is_some() {
+            // `rename` replaces an existing destination on Unix. A hard link creates the target
+            // only when absent, so a concurrent save can never be silently overwritten.
+            match std::fs::hard_link(&old_path, &new_path) {
+                Ok(()) => std::fs::remove_file(&old_path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+                // No hard links on this volume (exFAT, some network shares). The destination was
+                // checked just above.
+                Err(_) => std::fs::rename(&old_path, &new_path),
+            }
+        } else {
+            std::fs::rename(&old_path, &new_path)
+        };
+        match rename_result {
             Ok(()) => {
+                if let Some(workspace_id) = workspace_id.as_deref()
+                    && let Err(error) = self.config.rename_workspace_script(
+                        workspace_id,
+                        &edit.old_name,
+                        new_path
+                            .file_stem()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(&new_name),
+                    )
+                {
+                    self.error_dialog = Some(error.to_string());
+                }
                 self.refresh_query_files(cx);
                 if let Some(index) = self
                     .query_files
@@ -3463,7 +4292,61 @@ impl AppView {
 fn query_in_scope(file: &QueryFileInfo, schema: Option<&str>) -> bool {
     match schema {
         Some(scope) => file.schema.is_none() || file.schema.as_deref() == Some(scope),
-        None => file.schema.is_none(),
+        None => true,
+    }
+}
+
+fn query_in_connection_scope(
+    file: &QueryFileInfo,
+    connection_id: &str,
+    group_id: Option<u64>,
+) -> bool {
+    file.connection_id == connection_id
+        || group_id.is_some_and(|group_id| file.group_id == Some(group_id))
+}
+
+#[cfg(test)]
+mod query_scope_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn file(schema: Option<&str>) -> QueryFileInfo {
+        QueryFileInfo {
+            path: PathBuf::new(),
+            name: String::new(),
+            connection_id: "conn".into(),
+            group_id: None,
+            workspace_id: None,
+            database: "db".into(),
+            schema: schema.map(str::to_string),
+            size: 0,
+            created: None,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn database_scope_includes_every_schema_and_schema_scope_includes_database_level() {
+        assert!(query_in_scope(&file(None), None));
+        assert!(query_in_scope(&file(Some("sales")), None));
+        assert!(query_in_scope(&file(None), Some("sales")));
+        assert!(query_in_scope(&file(Some("sales")), Some("sales")));
+        assert!(!query_in_scope(&file(Some("hr")), Some("sales")));
+    }
+
+    #[test]
+    fn connection_scope_includes_its_files_and_group_without_leaking_ungrouped_files() {
+        let mut own = file(None);
+        own.connection_id = "own".into();
+        let mut group = file(None);
+        group.connection_id.clear();
+        group.group_id = Some(9);
+        let mut unrelated = file(None);
+        unrelated.connection_id = "other".into();
+        assert!(query_in_connection_scope(&own, "own", Some(9)));
+        assert!(query_in_connection_scope(&group, "own", Some(9)));
+        assert!(!query_in_connection_scope(&unrelated, "own", Some(9)));
+        assert!(!query_in_connection_scope(&unrelated, "own", None));
     }
 }
 
@@ -3495,6 +4378,7 @@ const SAVE_DIALOG_COMBO_WIDTH: f32 = 380.0;
 /// `<connection>/<database>/<schema>/`; a group query lives under `_groups/<group_id>/`.
 pub(super) fn scan_query_files(config: &ConfigStore) -> Vec<QueryFileInfo> {
     let root = config.queries_dir();
+    let workspace_file = config.load_workspaces().ok();
     let mut files = Vec::new();
     let Ok(connections) = std::fs::read_dir(&root) else {
         return files;
@@ -3518,6 +4402,23 @@ pub(super) fn scan_query_files(config: &ConfigStore) -> Vec<QueryFileInfo> {
                     continue;
                 };
                 scan_query_dir(&group.path(), "", "", None, Some(group_id), &mut files);
+            }
+            continue;
+        }
+        // `_workspaces` is a reserved query directory, not a connection id. Hand-added files
+        // have no connection metadata but remain visible as workspace scripts.
+        if connection_id == "_workspaces" {
+            let Ok(workspaces) = std::fs::read_dir(connection.path()) else {
+                continue;
+            };
+            for workspace in workspaces.flatten() {
+                if is_dir(&workspace) {
+                    let workspace_id = workspace.file_name().to_string_lossy().into_owned();
+                    let metadata = workspace_file.as_ref().and_then(|file| {
+                        file.workspaces.iter().find(|item| item.id == workspace_id)
+                    });
+                    scan_workspace_query_dir(&workspace.path(), metadata, &mut files);
+                }
             }
             continue;
         }
@@ -3593,8 +4494,48 @@ fn scan_query_dir(
                 .unwrap_or_default(),
             connection_id: connection_id.to_string(),
             group_id,
+            workspace_id: None,
             database: database.to_string(),
             schema: schema.map(str::to_string),
+            size: metadata.as_ref().map(|meta| meta.len()).unwrap_or(0),
+            created: metadata.as_ref().and_then(|meta| meta.created().ok()),
+            modified: metadata.and_then(|meta| meta.modified().ok()),
+            path,
+        });
+    }
+}
+
+fn scan_workspace_query_dir(
+    dir: &std::path::Path,
+    workspace: Option<&rustgrid_config::Workspace>,
+    files: &mut Vec<QueryFileInfo>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("sql") {
+            continue;
+        }
+        let metadata = entry.metadata().ok();
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let script = workspace
+            .and_then(|workspace| workspace.scripts.iter().find(|script| script.name == name));
+        files.push(QueryFileInfo {
+            name,
+            connection_id: script
+                .and_then(|script| script.connection_id.clone())
+                .unwrap_or_default(),
+            group_id: None,
+            workspace_id: dir.file_name().map(|id| id.to_string_lossy().into_owned()),
+            database: script
+                .and_then(|script| script.database.clone())
+                .unwrap_or_default(),
+            schema: script.and_then(|script| script.schema.clone()),
             size: metadata.as_ref().map(|meta| meta.len()).unwrap_or(0),
             created: metadata.as_ref().and_then(|meta| meta.created().ok()),
             modified: metadata.and_then(|meta| meta.modified().ok()),
@@ -3841,6 +4782,46 @@ mod tests {
     use rustgrid_postgresql::PostgresDriver;
     use std::sync::Arc;
 
+    #[test]
+    fn scan_query_files_keeps_workspaces_out_of_connection_ids() {
+        let root =
+            std::env::temp_dir().join(format!("rustgrid-query-workspaces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = ConfigStore::with_root(&root);
+        let dir = config.workspace_queries_dir("team/green");
+        std::fs::create_dir_all(&dir).expect("workspace query dir");
+        std::fs::write(dir.join("hand-added.sql"), "select 1").expect("query file");
+        let files = scan_query_files(&config);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].connection_id, "");
+        assert!(files[0].workspace_id.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn query_picker_filters_by_connection_database_and_group() {
+        let mut file = QueryFileInfo {
+            path: "one.sql".into(),
+            name: "one".into(),
+            connection_id: "conn".into(),
+            group_id: None,
+            database: "db".into(),
+            schema: Some("schema".into()),
+            workspace_id: None,
+            size: 0,
+            created: None,
+            modified: None,
+        };
+        assert!(query_picker_matches(&file, Some("conn"), "db", None));
+        assert!(!query_picker_matches(&file, Some("other"), "db", None));
+        assert!(!query_picker_matches(&file, Some("conn"), "other", None));
+        assert!(!query_picker_matches(&file, None, "db", None));
+        file.group_id = Some(42);
+        assert!(query_picker_matches(&file, None, "", Some(42)));
+        assert!(!query_picker_matches(&file, Some("conn"), "db", None));
+        assert!(!query_picker_matches(&file, None, "", Some(43)));
+    }
+
     fn postgres_node() -> ConnectionNode {
         let database = DatabaseNode {
             name: "mydb".into(),
@@ -3877,6 +4858,143 @@ mod tests {
             databases: Loadable::Loaded(vec![database]),
             expanded: true,
         }
+    }
+
+    #[gpui_kit::test]
+    fn internal_query_history_reopens_with_its_original_scope(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "rustgrid-query-history-{}-{}",
+            std::process::id(),
+            crate::form::now_nanos()
+        ));
+        let config = Arc::new(ConfigStore::with_root(&root));
+        let path = config
+            .save_query_file(&SavedQuery {
+                name: "history".into(),
+                sql: "SELECT 1".into(),
+                connection_id: "pg".into(),
+                group_id: None,
+                database: "mydb".into(),
+                schema: Some("app".into()),
+                workspace_id: None,
+            })
+            .unwrap();
+        let external = root.join("external.sql");
+        std::fs::write(&external, "SELECT 2").unwrap();
+        let mut registry = DriverRegistry::new();
+        registry.register(Arc::new(PostgresDriver::new()));
+        let app = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.new(|cx| AppView::new(Arc::new(registry), config, Arc::new(Runtime::new()), cx))
+        });
+        app.update(cx, |app, cx| {
+            app.connections.push(postgres_node());
+            assert!(app.internal_query_index(&path).is_some());
+            assert!(app.internal_query_index(&external).is_none());
+            assert_eq!(app.recent_sql_label(&path), "history — pg / mydb / app");
+            assert_eq!(
+                app.recent_sql_label(&external),
+                format!("external.sql — {}", root.display())
+            );
+            assert_eq!(
+                app.recent_sql_label(std::path::Path::new("external.sql")),
+                "external.sql"
+            );
+            let missing = app
+                .config
+                .queries_dir()
+                .join("pg")
+                .join("mydb")
+                .join("missing.sql");
+            let label = app.recent_sql_label(&missing);
+            assert!(label.starts_with("missing.sql — "));
+            assert!(!label.contains(&root.to_string_lossy().to_string()));
+            let group_path = app
+                .config
+                .save_query_file(&SavedQuery {
+                    name: "group_query".into(),
+                    sql: "SELECT 2".into(),
+                    connection_id: String::new(),
+                    group_id: Some(42),
+                    database: String::new(),
+                    schema: None,
+                    workspace_id: None,
+                })
+                .unwrap();
+            app.refresh_query_files(cx);
+            let group_label = app.recent_sql_label(&group_path);
+            assert!(group_label.starts_with("group_query — "));
+            assert!(group_label.ends_with("42"));
+            app.open_saved_query(app.internal_query_index(&path).unwrap(), cx);
+            assert_eq!(app.recent_sql_files.first(), Some(&path));
+            assert_eq!(app.queries[0].schema.as_deref(), Some("app"));
+            app.queries[0].sql = "unsaved".into();
+            app.open_recent_sql_file(path.clone(), cx);
+            assert_eq!(app.queries.len(), 1);
+            assert_eq!(app.queries[0].sql, "unsaved");
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn external_query_save_prompts_but_internal_query_saves_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "rustgrid-query-save-{}-{}",
+            std::process::id(),
+            crate::form::now_nanos()
+        ));
+        let config = Arc::new(ConfigStore::with_root(&root));
+        let internal = config
+            .save_query_file(&SavedQuery {
+                name: "internal".into(),
+                sql: "old".into(),
+                connection_id: "pg".into(),
+                group_id: None,
+                database: "mydb".into(),
+                schema: None,
+                workspace_id: None,
+            })
+            .unwrap();
+        let external = root.join("external.sql");
+        std::fs::write(&external, "old").unwrap();
+        let app = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.new(|cx| {
+                AppView::new(
+                    Arc::new(DriverRegistry::new()),
+                    config,
+                    Arc::new(Runtime::new()),
+                    cx,
+                )
+            })
+        });
+        let (handle, app) = crate::app::open_test_window(cx, size(px(800.), px(600.)), app);
+        let mut cx = gpui::VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut tab = QueryTab::new(1);
+                tab.saved_path = Some(external.clone());
+                tab.sql = "new".into();
+                tab.baseline = "old".into();
+                app.queries.push(tab);
+                app.active_query = Some(0);
+                app.begin_save_query(window, cx);
+                assert!(app.save_query_dialog.is_some());
+                assert_eq!(std::fs::read_to_string(&external).unwrap(), "old");
+                app.cancel_save_query(cx);
+                app.queries[0].saved_path = Some(internal.clone());
+                app.begin_save_query(window, cx);
+                assert!(app.save_query_dialog.is_none());
+                assert_eq!(std::fs::read_to_string(&internal).unwrap(), "new");
+                app.begin_open_query(cx);
+            });
+            let _ = window.draw(cx);
+            assert!(app.read(cx).open_query_dialog.is_some());
+            assert!(app.read(cx).open_query_combo.is_some());
+        });
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4193,6 +5311,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// Locating a view expands the category that is drawn: the schema's own one, or the database's
+    /// when the tree has no schema level.
+    #[gpui_kit::test]
+    fn locating_a_view_expands_the_category_the_tree_draws(cx: &mut gpui::TestAppContext) {
+        for grouped in [true, false] {
+            let path = std::env::temp_dir().join(format!(
+                "rustgrid-query-locate-{grouped}-{}-{}",
+                std::process::id(),
+                crate::form::now_nanos()
+            ));
+            let config = Arc::new(ConfigStore::with_root(&path));
+            let mut registry = DriverRegistry::new();
+            registry.register(Arc::new(PostgresDriver::new()));
+            let app = cx.update(|cx| {
+                gpui_kit::init(cx);
+                cx.new(|cx| AppView::new(Arc::new(registry), config, Arc::new(Runtime::new()), cx))
+            });
+            app.update(cx, |app, cx| {
+                app.connections.push(postgres_node());
+                app.tree_group_schemas = grouped;
+                app.open_query_with(Some(0), Some("mydb".into()), None, cx);
+                let mut view = ViewTabState::new("app.clients".into());
+                view.original_name = Some("app.clients".into());
+                app.queries[0].view = Some(view);
+                app.locate_active_tab(cx);
+
+                let Loadable::Loaded(databases) = &app.connections[0].databases else {
+                    panic!("the database list is loaded");
+                };
+                let in_schema = databases[0]
+                    .schema_categories
+                    .get("app")
+                    .is_some_and(|expansion| expansion.views);
+                assert_eq!(
+                    (in_schema, databases[0].categories.views),
+                    (grouped, !grouped)
+                );
+            });
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
     /// Clicking a gutter run button on an unconnected query must be a no-op: the toolbar's Run
     /// button is disabled, and opening a result panel with only "未连接" would look like a blank
     /// page.
@@ -4217,6 +5377,58 @@ mod tests {
             assert_eq!(app.active_query, None, "the gutter run must be ignored");
             assert!(app.queries[0].result_error.is_none());
             assert!(app.queries[0].results.is_empty());
+        });
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The editor reports a keystroke from inside its own update: reacting to it must not update
+    /// the editor again, which aborts the application.
+    #[gpui_kit::test]
+    fn typing_and_inserting_a_snippet_work_without_a_connection(cx: &mut gpui::TestAppContext) {
+        let path = std::env::temp_dir().join(format!(
+            "rustgrid-query-unconnected-typing-{}-{}",
+            std::process::id(),
+            crate::form::now_nanos()
+        ));
+        let config = Arc::new(ConfigStore::with_root(&path));
+        let app = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.new(|cx| {
+                AppView::new(
+                    Arc::new(DriverRegistry::new()),
+                    config,
+                    Arc::new(Runtime::new()),
+                    cx,
+                )
+            })
+        });
+        app.update(cx, |app, cx| {
+            app.open_query_with(None, None, None, cx);
+        });
+        let (handle, app) = open_test_window(cx, gpui::size(px(1200.0), px(800.0)), app);
+        let mut cx = gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let editor = app.update(cx, |app, cx| app.ensure_query_editor(0, cx).unwrap());
+            assert!(editor.update(cx, |editor, cx| editor.focus(window, cx)));
+        });
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        app.update(&mut cx, |app, _| assert_eq!(app.queries[0].sql, "x"));
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let snippet = sql_snippets::snippets(app.snippet_language(0))[0];
+                app.insert_snippet(0, snippet, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        app.update(&mut cx, |app, _| {
+            assert_eq!(
+                app.queries[0].sql,
+                "xSELECT *\nFROM table_name\nFETCH FIRST 10 ROWS ONLY;"
+            );
         });
         let _ = std::fs::remove_dir_all(path);
     }

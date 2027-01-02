@@ -15,6 +15,8 @@ members = [
     "crates/rustgrid-mongodb",
     "crates/rustgrid-tunnel",
     "crates/rustgrid-odbc",
+    "crates/rustgrid-remote",
+    "crates/rustgrid-server",
     "crates/rustgrid-config",
     "crates/rustgrid-app",
     "tools/rgbench",
@@ -33,7 +35,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.33"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -52,6 +54,7 @@ rustgrid-postgresql = { path = "crates/rustgrid-postgresql" }
 rustgrid-oracle = { path = "crates/rustgrid-oracle" }
 rustgrid-clickhouse = { path = "crates/rustgrid-clickhouse" }
 rustgrid-tunnel = { path = "crates/rustgrid-tunnel" }
+rustgrid-remote = { path = "crates/rustgrid-remote" }
 rustgrid-odbc = { path = "crates/rustgrid-odbc" }
 rustgrid-redis = { path = "crates/rustgrid-redis" }
 rustgrid-mongodb = { path = "crates/rustgrid-mongodb" }
@@ -66,7 +69,12 @@ serde = { version = "1", features = ["derive"] }
 # `preserve_order` keeps a JSON object's field order, which MongoDB command documents require
 # (the command name must be the first key). Indexmap is already in the lock file.
 serde_json = { version = "1", features = ["preserve_order"] }
+schemars = "1"
 thiserror = "2"
+# Wire format of the remote server. MessagePack with named fields is self-describing, which the
+# models need (`skip_serializing_if`, adjacently tagged enums), and carries binary cells compactly.
+rmp-serde = "1"
+rmcp = { version = "=3.17.1", default-features = false, features = ["server", "macros"] }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
@@ -92,6 +100,7 @@ mongodb = { version = "3.10", default-features = false, features = [
     "compat-3-3-0",
 ] }
 libloading = "0.8"
+libc = "0.2"
 bb8 = { version = "0.9", default-features = false }
 tokio-util = { version = "0.7", features = ["compat"] }
 uuid = { version = "1", default-features = false }
@@ -152,7 +161,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData"] }
 lsp-types = "0.97"
 ropey = "=2.0.0-beta.1"
-sqlparser = "0.62"
+sqlparser = { version = "0.62", features = ["visitor"] }
 sqlformat = "0.5"
 rust_xlsxwriter = { version = "0.99", default-features = false }
 calamine = { version = "0.36", default-features = false, features = ["dates"] }
@@ -174,7 +183,6 @@ hex = "0.4"
 # in-place replacement and relaunch. Uses ureq (blocking, rustls) instead of the default reqwest
 # client to keep the dependency tree small.
 self_update = { version = "1.3", default-features = false, features = [
-    "github",
     "manifest",
     "checksums",
     "ureq",
@@ -188,7 +196,10 @@ self_update = { version = "1.3", default-features = false, features = [
 chacha20poly1305 = "0.11"
 base64 = "0.22"
 russh = { version = "0.63", default-features = false, features = ["ring", "rsa"] }
-sha1 = "0.10"
+sha1 = "0.11"
+# Test fixture only: the MySQL compatibility fake server decrypts the caching_sha2_password
+# OAEP-SHA1 RSA payload the client sends (same version sqlx-mysql uses).
+rsa = "0.10.0-rc.18"
 zstd = "0.13"
 raw-window-handle = "0.6"
 embed-resource = "3"

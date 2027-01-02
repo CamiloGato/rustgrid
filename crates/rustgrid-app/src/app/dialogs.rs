@@ -56,6 +56,17 @@ fn paste_choice_row(
         .child(div().text_size(px(12.0)).child(label))
 }
 
+/// The right-aligned button row shared by the workspace dialogs.
+fn dialog_footer() -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .w_full()
+        .gap_2()
+}
+
 impl AppView {
     /// Reconciles AppView dialog state with the `Root`-owned dialog stack. Called every render.
     pub(super) fn sync_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -81,6 +92,14 @@ impl AppView {
             Some(DialogKind::Password)
         } else if self.save_query_dialog.is_some() {
             Some(DialogKind::SaveQuery)
+        } else if self.workspace_dialog.is_some() {
+            Some(DialogKind::Workspace)
+        } else if self.workspace_manager_open {
+            Some(DialogKind::WorkspaceManager)
+        } else if self.workspace_delete_confirm.is_some() {
+            Some(DialogKind::WorkspaceDelete)
+        } else if self.open_query_dialog.is_some() {
+            Some(DialogKind::OpenQuery)
         } else if self.unsaved_confirm.is_some() {
             Some(DialogKind::Unsaved)
         } else if self.export_choice.is_some() {
@@ -89,6 +108,8 @@ impl AppView {
             Some(DialogKind::NewKey)
         } else if self.key_ttl_dialog.is_some() {
             Some(DialogKind::KeyTtl)
+        } else if let Some(item) = self.mcp.approval() {
+            Some(DialogKind::McpApproval(item.serial))
         } else if self.error_dialog.is_some() {
             Some(DialogKind::Error)
         } else if self.delete_confirm.is_some() {
@@ -119,14 +140,129 @@ impl AppView {
             Some(DialogKind::Collection) => self.open_collection_modal(window, cx),
             Some(DialogKind::Password) => self.open_password_prompt(window, cx),
             Some(DialogKind::SaveQuery) => self.open_save_query_dialog(window, cx),
+            Some(DialogKind::Workspace) => self.open_workspace_dialog(window, cx),
+            Some(DialogKind::WorkspaceManager) => self.open_workspace_manager_dialog(window, cx),
+            Some(DialogKind::WorkspaceDelete) => self.open_workspace_delete_dialog(window, cx),
+            Some(DialogKind::OpenQuery) => self.open_query_picker_dialog(window, cx),
             Some(DialogKind::Error) => self.open_error_dialog(window, cx),
             Some(DialogKind::Confirm) => self.open_confirm_dialog(window, cx),
             Some(DialogKind::Unsaved) => self.open_unsaved_dialog(window, cx),
             Some(DialogKind::ExportChoice) => self.open_export_choice_dialog(window, cx),
             Some(DialogKind::NewKey) => self.open_new_key_dialog(window, cx),
             Some(DialogKind::KeyTtl) => self.open_key_ttl_dialog(window, cx),
+            Some(DialogKind::McpApproval(_)) => self.open_mcp_approval_dialog(window, cx),
             None => {}
         }
+    }
+
+    fn open_mcp_approval_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some((id, snapshot)) = self
+            .mcp
+            .approval()
+            .map(|item| (item.run_id.clone(), item.snapshot.clone()))
+        else {
+            return;
+        };
+        let connection_name = self
+            .connections
+            .iter()
+            .find(|node| node.profile.id == snapshot.connection_id)
+            .map(|node| node.profile.name.clone())
+            .unwrap_or_default();
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let theme = app.read(cx).theme;
+            let approve = app.downgrade();
+            let reject = app.downgrade();
+            let close = app.downgrade();
+            let connection_name = connection_name.clone();
+            let database = snapshot.database.clone().unwrap_or_default();
+            let schema = snapshot.schema.clone().unwrap_or_default();
+            let sql = snapshot.sql.clone();
+            let (reject_id, approve_id, close_id) = (id.clone(), id.clone(), id.clone());
+            let lines = sql.lines().count();
+            dialog
+                .entrance(DIALOG_ENTRANCE)
+                // It opens on its own: a click meant for the page behind must not reject it.
+                .overlay_closable(false)
+                .title(t!("mcp.approval.title").to_string())
+                .centered()
+                .content(move |content, _window, _cx| {
+                    content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .max_h(px(460.0))
+                            .child(format!(
+                                "{}: {}",
+                                t!("mcp.approval.connection"),
+                                connection_name.clone()
+                            ))
+                            .child(format!(
+                                "{}: {}",
+                                t!("mcp.approval.database"),
+                                database.clone()
+                            ))
+                            .when(!schema.is_empty(), |content| {
+                                content.child(format!("{}: {schema}", t!("mcp.approval.schema")))
+                            })
+                            // A long script scrolls: say so before it is approved unread.
+                            .child(format!("{}: {lines}", t!("mcp.approval.lines")))
+                            .child(
+                                div()
+                                    .id("mcp-approval-sql")
+                                    .font_family("Consolas")
+                                    .max_h(px(340.0))
+                                    .overflow_y_scroll()
+                                    .child(SelectableText::new(
+                                        "mcp-approval-sql-text",
+                                        sql.clone(),
+                                    )),
+                            ),
+                    )
+                })
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(ui::button(
+                            "mcp-reject",
+                            t!("mcp.approval.reject").to_string(),
+                            ButtonKind::Normal,
+                            theme,
+                            move |_, _, cx| {
+                                let _ = reject.update(cx, |app, cx| {
+                                    app.answer_agent_approval(&reject_id, false, cx);
+                                });
+                            },
+                        ))
+                        .child(ui::button(
+                            "mcp-approve",
+                            t!("mcp.approval.approve").to_string(),
+                            ButtonKind::Normal,
+                            theme,
+                            move |_, _, cx| {
+                                let _ = approve.update(cx, |app, cx| {
+                                    app.answer_agent_approval(&approve_id, true, cx);
+                                });
+                            },
+                        )),
+                )
+                // Enter must never approve: the dialog can open while the user is typing.
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(false)
+                        .on_ok(|_, _, _| false),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = close.update(cx, |app, cx| {
+                        app.answer_agent_approval(&close_id, false, cx);
+                    });
+                })
+        });
     }
 
     fn open_error_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -986,6 +1122,95 @@ impl AppView {
         });
     }
 
+    fn open_query_picker_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let footer = app.update(cx, |app, cx| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .w_full()
+                    .gap_2()
+                    .h(px(46.0))
+                    .child(app.dialog_button(
+                        "open-query-local",
+                        t!("query.open_local").to_string(),
+                        false,
+                        cx.listener(|this, _, _, cx| this.browse_sql_file(cx)),
+                    ))
+                    .child(app.dialog_button(
+                        "open-query-cancel",
+                        t!("form.cancel").to_string(),
+                        false,
+                        cx.listener(|this, _, _, cx| this.cancel_open_query(cx)),
+                    ))
+                    .child(app.dialog_button(
+                        "open-query-ok",
+                        t!("query.open_file").to_string(),
+                        true,
+                        cx.listener(|this, _, _, cx| this.submit_open_query(cx)),
+                    ))
+                    .into_any_element()
+            });
+            let content_app = app.clone();
+            let on_close = app.downgrade();
+            dialog
+                .entrance(DIALOG_ENTRANCE)
+                .title(t!("query.open_query").to_string())
+                .w(px(460.0))
+                .centered()
+                .content(move |content, _, cx| {
+                    let body = content_app.update(cx, |app, _| {
+                        let mut body = div().flex().flex_col().gap_3().p_4();
+                        for (label, combo) in [
+                            (
+                                t!("info.connection").to_string(),
+                                app.open_connection_combo.as_ref(),
+                            ),
+                            (
+                                t!("query.schema").to_string(),
+                                app.open_database_combo.as_ref(),
+                            ),
+                            (
+                                t!("query.save_title").to_string(),
+                                app.open_query_combo.as_ref(),
+                            ),
+                        ] {
+                            let mut row = div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_size(px(12.0)).child(label));
+                            if let Some(combo) = combo {
+                                row = row.child(div().w_full().child(combo.clone()));
+                            }
+                            body = body.child(row);
+                        }
+                        if let Some(error) = app
+                            .open_query_dialog
+                            .as_ref()
+                            .and_then(|dialog| dialog.error.as_ref())
+                        {
+                            body = body.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(app.theme.danger))
+                                    .child(error.clone()),
+                            );
+                        }
+                        body
+                    });
+                    content.child(body)
+                })
+                .footer(footer)
+                .on_close(move |_, _, cx| {
+                    let _ = on_close.update(cx, |app, cx| app.cancel_open_query(cx));
+                })
+        });
+    }
+
     /// Opens the "save query" dialog as a `Root`-managed modal. The dialog body reads its state
     /// back from `AppView` each frame, so the name field and location picker stay live.
     fn open_save_query_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1039,7 +1264,541 @@ impl AppView {
         });
     }
 
-    fn save_query_dialog_body(&self, _cx: &mut Context<'_, Self>) -> AnyElement {
+    fn open_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let (title, theme) = {
+                let app = app.read(cx);
+                let editing = app
+                    .workspace_dialog
+                    .as_ref()
+                    .is_some_and(|state| state.edit_id.is_some());
+                let title = if editing {
+                    t!("workspace.edit_title").to_string()
+                } else {
+                    t!("workspace.new_title").to_string()
+                };
+                (title, app.theme)
+            };
+            let footer_ok = app.downgrade();
+            let footer_cancel = app.downgrade();
+            let close_app = app.downgrade();
+            let cancel_app = app.downgrade();
+            let ok_app = app.downgrade();
+            let body_app = app.clone();
+            dialog
+                .entrance(DIALOG_ENTRANCE)
+                .title(title)
+                .w(px(460.0))
+                .centered()
+                .content(move |content, window, cx| {
+                    let body = body_app.update(cx, |app, cx| {
+                        app.workspace_dialog_body(cx).into_any_element()
+                    });
+                    if body_app.update(cx, |app, _cx| take_dialog_focus(&mut app.dialog_focus_done))
+                        && let Some(input) = body_app.read(cx).workspace_name_input.clone()
+                    {
+                        input.update(cx, |input, cx| input.focus_state(window, cx));
+                    }
+                    // The SSH fields make it taller than a small window.
+                    let height = (window.viewport_size().height - px(180.0)).max(px(200.0));
+                    content.child(
+                        div()
+                            .id("workspace-dialog-body")
+                            .max_h(height)
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                })
+                .footer(
+                    dialog_footer()
+                        .child(ui::dialog_button(
+                            "workspace-cancel",
+                            t!("form.cancel").to_string(),
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                let _ = footer_cancel
+                                    .update(cx, |app, cx| app.cancel_workspace_dialog(cx));
+                            },
+                        ))
+                        .child(ui::dialog_button(
+                            "workspace-ok",
+                            t!("form.ok").to_string(),
+                            true,
+                            theme,
+                            move |_, _, cx| {
+                                let _ =
+                                    footer_ok.update(cx, |app, cx| app.save_workspace_dialog(cx));
+                            },
+                        )),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(t!("form.ok").to_string())
+                        .cancel_text(t!("form.cancel").to_string())
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let _ = ok_app.update(cx, |app, cx| app.save_workspace_dialog(cx));
+                            false
+                        })
+                        .on_cancel(move |_, _, cx| {
+                            let _ =
+                                cancel_app.update(cx, |app, cx| app.cancel_workspace_dialog(cx));
+                            true
+                        }),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = close_app.update(cx, |app, cx| app.cancel_workspace_dialog(cx));
+                })
+        });
+    }
+
+    fn open_workspace_manager_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let theme = app.read(cx).theme;
+            let body_app = app.clone();
+            let new_app = app.downgrade();
+            let cancel_app = app.downgrade();
+            let close_app = app.downgrade();
+            let footer_new = app.downgrade();
+            let footer_close = app.downgrade();
+            dialog
+                .entrance(DIALOG_ENTRANCE)
+                .title(t!("workspace.manage_title").to_string())
+                .w(px(460.0))
+                .centered()
+                .content(move |content, _window, cx| {
+                    let rows = body_app.update(cx, |app, cx| {
+                        let mut list = div()
+                            .id("workspace-manager-list")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .max_h(px(320.0))
+                            .overflow_y_scroll();
+                        if app.workspaces.workspaces.is_empty() {
+                            list = list.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(t!("workspace.none").to_string()),
+                            );
+                        }
+                        let items = app
+                            .workspaces
+                            .workspaces
+                            .iter()
+                            .map(|workspace| {
+                                (
+                                    workspace.id.clone(),
+                                    workspace.name.clone(),
+                                    workspace.connection_ids.len(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        for (id, name, count) in items {
+                            let edit_id = id.clone();
+                            list = list.child(
+                                div()
+                                    .id(SharedString::from(format!("workspace-manager-{id}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .w_full()
+                                    .px_2()
+                                    .py_2()
+                                    .rounded(px(4.0))
+                                    .hover(|style| style.bg(rgb(theme.tree_hover_bg)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().text_size(px(12.0)).child(name))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(theme.text_muted))
+                                                    .child(
+                                                        t!(
+                                                            "workspace.connection_count",
+                                                            count = count
+                                                        )
+                                                        .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("workspace-edit-{id}")))
+                                            .px_2()
+                                            .py_1()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .child(t!("workspace.edit").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.begin_workspace_edit(&edit_id, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "workspace-delete-{id}"
+                                            )))
+                                            .px_2()
+                                            .py_1()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(theme.danger))
+                                            .child(t!("workspace.delete").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request_workspace_delete(&id, cx)
+                                            })),
+                                    ),
+                            );
+                        }
+                        list.into_any_element()
+                    });
+                    content.child(rows)
+                })
+                .on_close(move |_, _, cx| {
+                    let _ = close_app.update(cx, |app, cx| app.close_workspace_manager(cx));
+                })
+                .footer(
+                    dialog_footer()
+                        .child(ui::dialog_button(
+                            "workspace-manager-close",
+                            t!("common.close").to_string(),
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                let _ = footer_close
+                                    .update(cx, |app, cx| app.close_workspace_manager(cx));
+                            },
+                        ))
+                        .child(ui::dialog_button(
+                            "workspace-manager-new",
+                            t!("workspace.new").to_string(),
+                            true,
+                            theme,
+                            move |_, _, cx| {
+                                let _ =
+                                    footer_new.update(cx, |app, cx| app.begin_workspace_create(cx));
+                            },
+                        )),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(t!("workspace.new").to_string())
+                        .cancel_text(t!("form.cancel").to_string())
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let _ = new_app.update(cx, |app, cx| app.begin_workspace_create(cx));
+                            false
+                        })
+                        .on_cancel(move |_, _, cx| {
+                            let _ =
+                                cancel_app.update(cx, |app, cx| app.close_workspace_manager(cx));
+                            true
+                        }),
+                )
+        });
+    }
+
+    fn open_workspace_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let (name, theme) = app.update(cx, |app, _cx| {
+                (
+                    app.workspace_delete_confirm
+                        .as_ref()
+                        .map(|confirm| confirm.name.clone())
+                        .unwrap_or_default(),
+                    app.theme,
+                )
+            });
+            let confirm_app = app.downgrade();
+            let cancel_app = app.downgrade();
+            let close_app = app.downgrade();
+            let content_app = app.clone();
+            let footer_ok = app.downgrade();
+            let footer_cancel = app.downgrade();
+            dialog
+                .entrance(DIALOG_ENTRANCE)
+                .title(t!("workspace.delete_title").to_string())
+                .w(px(440.0))
+                .centered()
+                .content(move |content, _window, cx| {
+                    let mut body = div().flex().flex_col().gap_3().p_4().child(
+                        div().text_size(px(12.0)).child(
+                            t!("workspace.delete_keep_connections", name = name.clone())
+                                .to_string(),
+                        ),
+                    );
+                    if let Some(confirm) = content_app.read(cx).workspace_delete_confirm.as_ref() {
+                        let enabled = confirm.delete_scripts;
+                        let click_app = content_app.downgrade();
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .child(ui::checkbox_box(enabled, theme))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .child(t!("workspace.delete_scripts").to_string()),
+                                )
+                                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                                    let _ = click_app.update(cx, |app, cx| {
+                                        app.toggle_workspace_delete_scripts(cx)
+                                    });
+                                }),
+                        );
+                    }
+                    content.child(body)
+                })
+                .footer(
+                    dialog_footer()
+                        .child(ui::dialog_button(
+                            "workspace-delete-cancel",
+                            t!("form.cancel").to_string(),
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                let _ = footer_cancel
+                                    .update(cx, |app, cx| app.cancel_workspace_delete(cx));
+                            },
+                        ))
+                        .child(ui::dialog_button(
+                            "workspace-delete-ok",
+                            t!("workspace.delete").to_string(),
+                            true,
+                            theme,
+                            move |_, _, cx| {
+                                let _ = footer_ok
+                                    .update(cx, |app, cx| app.confirm_workspace_delete(cx));
+                            },
+                        )),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(t!("workspace.delete").to_string())
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text(t!("form.cancel").to_string())
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let _ =
+                                confirm_app.update(cx, |app, cx| app.confirm_workspace_delete(cx));
+                            true
+                        })
+                        .on_cancel(move |_, _, cx| {
+                            let _ =
+                                cancel_app.update(cx, |app, cx| app.cancel_workspace_delete(cx));
+                            true
+                        }),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = close_app.update(cx, |app, cx| app.cancel_workspace_delete(cx));
+                })
+        });
+    }
+
+    fn workspace_dialog_body(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let theme = self.theme;
+        if self.workspace_name_input.is_none() {
+            let weak = cx.weak_entity();
+            let initial = self
+                .workspace_dialog
+                .as_ref()
+                .map(|state| state.name.clone())
+                .unwrap_or_default();
+            self.workspace_name_input = Some(cx.new(move |cx| {
+                TextInput::new(
+                    theme,
+                    initial,
+                    TextInputOptions {
+                        placeholder: t!("workspace.name_placeholder").to_string().into(),
+                        clearable: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .on_change(Rc::new(move |value, _window, cx| {
+                    let _ =
+                        weak.update(cx, |app, cx| app.set_workspace_name(value.to_string(), cx));
+                }))
+            }));
+        }
+        if self.workspace_search_input.is_none() {
+            let weak = cx.weak_entity();
+            self.workspace_search_input = Some(cx.new(|cx| {
+                TextInput::new(
+                    theme,
+                    "",
+                    TextInputOptions {
+                        placeholder: t!("workspace.search_connections").to_string().into(),
+                        icon: Some("icons/search.svg"),
+                        clearable: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .on_change(Rc::new(move |value, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.set_workspace_search(value.to_string(), cx)
+                    });
+                }))
+            }));
+        }
+        if self.workspace_ssh_inputs.is_none()
+            && let Some(ssh) = self
+                .workspace_dialog
+                .as_ref()
+                .map(|state| state.ssh.clone())
+        {
+            self.workspace_ssh_inputs =
+                Some(self.remote_inputs(connection_form::RemoteOwner::Workspace, ssh, cx));
+        }
+        let Some(state) = self.workspace_dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        let ssh_on = state.ssh.enabled;
+        let mut ssh = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id("workspace-ssh")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .child(ui::checkbox_box(ssh_on, theme))
+                    .child(t!("workspace.ssh_enable").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_workspace_ssh(cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_muted))
+                    .child(t!("workspace.ssh_hint").to_string()),
+            );
+        if ssh_on && let Some(inputs) = self.workspace_ssh_inputs.as_ref() {
+            ssh = ssh.child(self.remote_fields(
+                connection_form::RemoteOwner::Workspace,
+                inputs,
+                state.ssh_host_missing,
+                None,
+                cx,
+            ));
+        }
+        let search = state.search.to_lowercase();
+        let selected = state.connection_ids.clone();
+        let connections = self
+            .connections
+            .iter()
+            .filter(|connection| {
+                search.is_empty() || connection.profile.name.to_lowercase().contains(&search)
+            })
+            .map(|connection| {
+                (
+                    connection.profile.id.clone(),
+                    connection.profile.name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut list = div()
+            .id("workspace-connections")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(if ssh_on { 140.0 } else { 260.0 }))
+            .overflow_y_scroll();
+        for (id, name) in connections {
+            let checked = selected.contains(&id);
+            let click_id = id.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("workspace-connection-{id}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.tree_hover_bg)))
+                    .child(ui::checkbox_box(checked, theme))
+                    .child(div().flex_1().text_size(px(12.0)).child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_workspace_connection(&click_id, cx)
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(t!("workspace.name_label").to_string()),
+                    )
+                    .child(
+                        div().w_full().h(px(28.0)).child(
+                            self.workspace_name_input
+                                .clone()
+                                .expect("workspace name input"),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(t!("workspace.connections_label").to_string()),
+                    )
+                    .child(
+                        div().w_full().h(px(28.0)).child(
+                            self.workspace_search_input
+                                .clone()
+                                .expect("workspace search input"),
+                        ),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(t!("workspace.connection_help").to_string()),
+                    ),
+            )
+            .child(ssh)
+            .into_any_element()
+    }
+
+    fn save_query_dialog_body(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let theme = self.theme;
         let Some(dialog) = self.save_query_dialog.as_ref() else {
             return div().into_any_element();
@@ -1086,12 +1845,74 @@ impl AppView {
                     ),
             );
         } else {
+            if let Some(workspace_id) = dialog.workspace_id.as_deref() {
+                let workspace_name = self
+                    .workspaces
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == workspace_id)
+                    .map(|workspace| workspace.name.clone())
+                    .unwrap_or_default();
+                let regular = cx.listener(|this, _event, _window, cx| {
+                    this.set_save_query_workspace(None, cx);
+                });
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(12.0)).child(format!(
+                            "{}: {workspace_name}",
+                            t!("workspace.save_location")
+                        )))
+                        .child(
+                            div()
+                                .id("query-save-regular-location")
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.brand))
+                                .child(t!("workspace.save_regular").to_string())
+                                .on_click(regular),
+                        ),
+                );
+            } else if let Some(workspace) = self.active_workspace() {
+                let workspace_id = workspace.id.clone();
+                let workspace_name = workspace.name.clone();
+                let choose = cx.listener(move |this, _event, _window, cx| {
+                    this.set_save_query_workspace(Some(workspace_id.clone()), cx);
+                });
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .child(t!("workspace.save_location").to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("query-save-workspace-location")
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.brand))
+                                .child(
+                                    t!("workspace.save_workspace", name = workspace_name)
+                                        .to_string(),
+                                )
+                                .on_click(choose),
+                        ),
+                );
+            }
             let mut connection = div().flex().flex_col().gap_1().child(
                 div()
                     .text_size(px(12.0))
                     .child(t!("info.connection").to_string()),
             );
-            if let Some(combo) = self.save_connection_combo.as_ref() {
+            if dialog.workspace_id.is_none()
+                && let Some(combo) = self.save_connection_combo.as_ref()
+            {
                 connection = connection.child(div().w_full().child(combo.clone()));
             }
             let mut schema = div().flex().flex_col().gap_1().child(
@@ -1099,11 +1920,77 @@ impl AppView {
                     .text_size(px(12.0))
                     .child(t!("query.schema").to_string()),
             );
-            if let Some(combo) = self.save_database_combo.as_ref() {
+            if dialog.workspace_id.is_none()
+                && let Some(combo) = self.save_database_combo.as_ref()
+            {
                 schema = schema.child(div().w_full().child(combo.clone()));
             }
-            body = body.child(connection).child(schema);
+            if dialog.workspace_id.is_none() {
+                body = body.child(connection).child(schema);
+            }
+            if dialog.workspace_id.is_none()
+                && dialog
+                    .connection_index
+                    .is_some_and(|index| self.driver_supports(index, DriverCapability::Schemas))
+                && let Some(combo) = self.save_schema_combo.as_ref()
+            {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .child(t!("query.column.schema").to_string()),
+                        )
+                        .child(div().w_full().child(combo.clone())),
+                );
+            }
         }
+        let destination = if let Some(group_id) = dialog.group_id {
+            self.config.group_query_file_path(group_id, &dialog.name)
+        } else if let Some(workspace_id) = dialog.workspace_id.as_deref() {
+            self.config
+                .workspace_query_file_path(workspace_id, &dialog.name)
+        } else if let Some(connection_index) = dialog.connection_index
+            && let Some(connection) = self.connections.get(connection_index)
+        {
+            self.config.query_file_path(
+                &connection.profile.id,
+                &dialog.database,
+                dialog.schema.as_deref(),
+                &dialog.name,
+            )
+        } else {
+            self.config.queries_dir()
+        };
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.text_muted))
+                        .child(destination.display().to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.brand))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.choose_queries_dir(cx)),
+                        )
+                        .child(t!("query.folder.change").to_string()),
+                ),
+        );
         if let Some(error) = dialog.error.as_ref() {
             body = body.child(
                 div()
@@ -1124,6 +2011,12 @@ impl AppView {
             .w_full()
             .gap_2()
             .h(px(46.0))
+            .child(self.dialog_button(
+                "save-query-local",
+                t!("query.save_local").to_string(),
+                false,
+                cx.listener(|this, _event, _window, cx| this.save_query_locally(cx)),
+            ))
             .child(self.dialog_button(
                 "save-query-cancel",
                 t!("form.cancel").to_string(),

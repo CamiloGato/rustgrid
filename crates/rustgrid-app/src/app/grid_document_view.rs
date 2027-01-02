@@ -1952,7 +1952,7 @@ mod tests {
                 )
             })
         });
-        app.update(cx, |app, _| app.editor_font_size = 13);
+        app.update(cx, |app, _| app.editor_font_size = 13.0);
         let columns = vec![ColumnInfo {
             name: "_id".to_string(),
             data_type: "objectId".to_string(),
@@ -1969,6 +1969,7 @@ mod tests {
             connection_name: "test".to_string(),
             connection_id: "test".to_string(),
             database: "main".to_string(),
+            schema: None,
             table: "events".to_string(),
             is_view: false,
             key_status: None,

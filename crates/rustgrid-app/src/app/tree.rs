@@ -225,7 +225,7 @@ impl AppView {
         );
     }
 
-    fn show_form(
+    pub(super) fn show_form(
         &mut self,
         mut form: ConnectionForm,
         _window: &mut Window,
@@ -340,11 +340,13 @@ impl AppView {
         self.form_initial = Some(form.clone());
         self.form_inputs = Some(inputs);
         self.form = Some(form);
+        self.form_notice = None;
         self.cancel_test_attempt();
         self.context_menu = None;
         self.rebuild_form_extra_inputs(cx);
         self.rebuild_form_engine_inputs(cx);
         self.rebuild_tunnel_inputs(cx);
+        self.rebuild_remote_inputs(cx);
         self.rebuild_form_db_picker(cx);
         self.open_connection_window(name_focus, cx);
         cx.notify();
@@ -361,9 +363,9 @@ impl AppView {
             .get(index)
             .map(|node| node.profile.id.clone());
         self.connections.remove(index);
-        if let Some(id) = removed_id {
-            groups::remove_connection_entry(&mut self.tree_layout, &id);
-            self.database_remarks.remove(&id);
+        if let Some(id) = removed_id.as_deref() {
+            groups::remove_connection_entry(&mut self.tree_layout, id);
+            self.database_remarks.remove(id);
         }
 
         let active_query_id = self
@@ -402,6 +404,18 @@ impl AppView {
         if let Err(error) = self.config.save_profiles(&profiles) {
             self.warn_persist("connections", error, cx);
         }
+        if let Some(id) = removed_id {
+            match self.config.remove_connection_from_workspaces(&id) {
+                Ok(()) => {
+                    for workspace in &mut self.workspaces.workspaces {
+                        workspace
+                            .connection_ids
+                            .retain(|connection_id| connection_id != &id);
+                    }
+                }
+                Err(error) => self.warn_persist("workspaces", error, cx),
+            }
+        }
         self.persist_secrets(cx);
         self.persist_settings();
 
@@ -420,19 +434,42 @@ impl AppView {
         if let Err(error) = self.config.save_profiles(&profiles) {
             self.warn_persist("connections", error, cx);
         }
+        self.reconcile_mcp_bridges();
     }
 
     pub(super) fn persist_secrets(&mut self, cx: &mut Context<'_, Self>) {
-        let secrets: BTreeMap<String, String> = self
+        let mut secrets: BTreeMap<String, String> = self
             .connections
             .iter()
             .filter(|node| node.password_saved)
-            .filter_map(|node| {
-                node.password
-                    .clone()
-                    .map(|password| (node.profile.id.clone(), password))
+            .flat_map(|node| {
+                let mut entries = Vec::new();
+                if let Some(password) = node.password.clone() {
+                    entries.push((node.profile.id.clone(), password));
+                }
+                if !node.profile.settings.remote.secret.is_empty() {
+                    entries.push((
+                        crate::form::remote_secret_key(&node.profile.id),
+                        node.profile.settings.remote.secret.clone(),
+                    ));
+                }
+                entries
             })
             .collect();
+        if self.workspace_config_writable {
+            secrets.extend(self.workspaces.workspaces.iter().filter_map(|workspace| {
+                let secret = workspace.ssh.as_ref()?.secret.clone();
+                (!secret.is_empty())
+                    .then(|| (crate::form::remote_secret_key(&workspace.id), secret))
+            }));
+        } else if let Ok(saved) = self.config.load_secrets() {
+            // The workspaces could not be read, so their secrets are not held here: keep them.
+            secrets.extend(
+                saved
+                    .into_iter()
+                    .filter(|(key, _)| key.starts_with(workspaces_view::WORKSPACE_ID_PREFIX)),
+            );
+        }
         if let Err(error) = self.config.save_secrets(&secrets) {
             self.warn_persist("passwords", error, cx);
         }
@@ -455,6 +492,15 @@ impl AppView {
             .connections
             .get(index)
             .and_then(|node| node.password.clone());
+        let profile = match self.resolve_remote(profile) {
+            Ok(profile) => profile,
+            Err(message) => {
+                self.disconnect(index, cx);
+                self.error_dialog = Some(message);
+                cx.notify();
+                return;
+            }
+        };
 
         let Some(driver) = self.registry.get(&profile.driver) else {
             let message = t!("error.driver_missing").to_string();
@@ -482,7 +528,7 @@ impl AppView {
             };
 
             let result = match runtime
-                .spawn(async move { driver.connect(&config).await })
+                .spawn(async move { rustgrid_remote::connect(driver.as_ref(), &config).await })
                 .await
             {
                 Ok(inner) => inner,
@@ -496,6 +542,7 @@ impl AppView {
                             node.status = ConnectionStatus::Connected(Arc::from(connection));
                             node.expanded = true;
                         }
+                        view.reconcile_mcp_bridges();
                         view.load_databases(index, cx);
                         // Reopen the last session's tables on this connection.
                         view.restore_session_tables(index, cx);
@@ -642,6 +689,7 @@ impl AppView {
             node.databases = Loadable::Idle;
             node.expanded = false;
         }
+        self.reconcile_mcp_bridges();
 
         // The object pane is scoped to one connection's database; a pane left pointing at this now
         // closed connection is stale, so clear it instead of rendering an empty list.
@@ -704,7 +752,8 @@ impl AppView {
         // table dropped outside the app would stay in the tree and in the object list forever (the
         // node would simply look unchanged). Databases that were never opened keep their `Idle`
         // cache and load lazily.
-        let reload_objects: Vec<(String, bool, bool, bool)> = previous
+        let supports_schemas = self.driver_supports(index, DriverCapability::Schemas);
+        let reload_objects: Vec<(String, bool, bool, bool, bool)> = previous
             .iter()
             .filter_map(|database| {
                 let tables = matches!(database.tables, Loadable::Loaded(_) | Loadable::Failed(_));
@@ -714,8 +763,9 @@ impl AppView {
                     database.sequences,
                     Loadable::Loaded(_) | Loadable::Failed(_)
                 );
-                (tables || routines || sequences)
-                    .then(|| (database.name.clone(), tables, routines, sequences))
+                let schemas = supports_schemas && database.opened;
+                (tables || routines || sequences || schemas)
+                    .then(|| (database.name.clone(), tables, routines, sequences, schemas))
             })
             .collect();
 
@@ -744,7 +794,7 @@ impl AppView {
                 // The object lists to re-fetch once the merged node is in place (see
                 // `reload_objects`): the database's position in the new list, its name, and which
                 // of its lists were loaded before.
-                let mut reload: Vec<(usize, String, bool, bool, bool)> = Vec::new();
+                let mut reload: Vec<(usize, String, bool, bool, bool, bool)> = Vec::new();
                 // Whether the server actually answered. A filtered connection falls back to its
                 // configured list when the listing is refused (see `resolve_visible_databases`), so
                 // the fallback must not turn a failed refresh into a successful one.
@@ -810,9 +860,10 @@ impl AppView {
                             // `previous`, so 刷新 actually reloads what the tree and the object
                             // list show instead of replaying the stale cache.
                             for (position, database) in merged.iter().enumerate() {
-                                if let Some((_, tables, routines, sequences)) = reload_objects
-                                    .iter()
-                                    .find(|(name, _, _, _)| name == &database.name)
+                                if let Some((_, tables, routines, sequences, schemas)) =
+                                    reload_objects
+                                        .iter()
+                                        .find(|(name, _, _, _, _)| name == &database.name)
                                 {
                                     reload.push((
                                         position,
@@ -820,6 +871,7 @@ impl AppView {
                                         *tables,
                                         *routines,
                                         *sequences,
+                                        *schemas,
                                     ));
                                 }
                             }
@@ -839,7 +891,8 @@ impl AppView {
                 }
                 view.notify_object_pane(cx);
                 cx.notify();
-                for (database_index, database_name, tables, routines, sequences) in reload {
+                for (database_index, database_name, tables, routines, sequences, schemas) in reload
+                {
                     if tables {
                         view.load_tables(
                             index,
@@ -864,6 +917,15 @@ impl AppView {
                             database_index,
                             objects_connection.clone(),
                             database_name.clone(),
+                            cx,
+                        );
+                    }
+                    if schemas {
+                        view.load_schemas(
+                            index,
+                            database_index,
+                            objects_connection.clone(),
+                            database_name,
                             cx,
                         );
                     }
@@ -959,6 +1021,15 @@ impl AppView {
                 }
             }
         }
+        if supports_schemas
+            && let Some(node) = self.connections.get_mut(connection_index)
+            && let Loadable::Loaded(databases) = &mut node.databases
+            && let Some(database) = databases.get_mut(database_index)
+            && (database.schemas.is_none()
+                || matches!(database.schemas, Some(Loadable::Idle | Loadable::Failed(_))))
+        {
+            should_load_schemas = true;
+        }
 
         if should_load
             && let Some(connection) = self.connection_arc(connection_index)
@@ -1013,7 +1084,7 @@ impl AppView {
         }
 
         if just_opened {
-            if supports_schemas {
+            if supports_schemas && self.tree_group_schemas {
                 // A schema-qualified engine shows objects only once a schema is opened: opening
                 // the database just reveals its schemas in the tree and clears the content pane.
                 self.object_pane = None;
@@ -1075,6 +1146,48 @@ impl AppView {
         if opened {
             self.show_objects_for_scope(connection_index, database_index, None, cx);
         }
+    }
+
+    /// Whether a schema engine's objects are listed together, without a schema level (Options →
+    /// General → Group objects by schema is off). Always false for engines without schemas.
+    pub(super) fn lists_schemas_flat(&self, connection_index: usize) -> bool {
+        !self.tree_group_schemas
+            && self.driver_supports(connection_index, DriverCapability::Schemas)
+    }
+
+    /// Rebuild tree and object-pane scope after the schema grouping preference changes.
+    pub(super) fn tree_grouping_changed(&mut self, cx: &mut Context<'_, Self>) {
+        self.tree_pane.update(cx, |tree, cx| {
+            if tree.selected.as_deref().is_some_and(|id| {
+                id.starts_with("schema-") || (id.starts_with("cat-") && id.split('-').count() > 4)
+            }) {
+                tree.selected = None;
+                tree.selected_table = None;
+            }
+            cx.notify();
+        });
+        if let Some(pane) = self.object_pane.as_ref().cloned() {
+            let (connection_index, database_index, schema, category) = {
+                let pane = pane.read(cx);
+                (
+                    pane.connection_index,
+                    pane.database_index,
+                    pane.schema.clone(),
+                    pane.category,
+                )
+            };
+            let flat = self.lists_schemas_flat(connection_index);
+            if flat && schema.is_some() {
+                self.show_object_category(connection_index, database_index, None, category, cx);
+            } else if !flat
+                && schema.is_none()
+                && self.driver_supports(connection_index, DriverCapability::Schemas)
+            {
+                self.object_pane = None;
+            }
+            pane.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
     }
 
     /// A plain click on a schema row: an already-open schema shows its objects for the active main
@@ -1156,6 +1269,8 @@ impl AppView {
         category: Category,
         cx: &mut Context<'_, Self>,
     ) {
+        // A flat tree has no schema level, so its lists always cover the whole database.
+        let schema = schema.filter(|_| !self.lists_schemas_flat(connection_index));
         let existing = self.object_pane.as_ref().map(|pane| {
             let pane = pane.read(cx);
             (
@@ -1208,6 +1323,8 @@ impl AppView {
         category: Category,
         cx: &mut Context<'_, Self>,
     ) {
+        // A flat tree has no schema level, so its lists always cover the whole database.
+        let schema = schema.filter(|_| !self.lists_schemas_flat(connection_index));
         let app = cx.weak_entity();
         let theme = self.theme;
         // A new pane's scroller has no bounds until its first paint. Seed it with the height the
@@ -1793,6 +1910,8 @@ impl AppView {
         }
         let connection_index = target.connection_index;
         let supports_schemas = self.driver_supports(connection_index, DriverCapability::Schemas);
+        // Without the schema level the categories sit under the database itself.
+        let lists_flat = self.lists_schemas_flat(connection_index);
 
         // An open group hides its connections until it is expanded.
         if let Some(id) = self
@@ -1826,7 +1945,8 @@ impl AppView {
                 database.expanded_schemas.insert(schema.to_string());
             }
             if let Some((_, kind)) = &target.leaf {
-                let expansion = database.categories_in_mut(target.schema.as_deref());
+                let schema = target.schema.as_deref().filter(|_| !lists_flat);
+                let expansion = database.categories_in_mut(schema);
                 match kind {
                     ObjectLeafKind::Table => expansion.tables = true,
                     ObjectLeafKind::View => expansion.views = true,
@@ -1848,7 +1968,7 @@ impl AppView {
                 .is_some_and(|(_, kind)| *kind == ObjectLeafKind::Sequence)
                 && matches!(database.sequences, Loadable::Idle | Loadable::Failed(_));
             load_schemas = supports_schemas
-                && target.schema.is_some()
+                && (target.schema.is_some() || !self.tree_group_schemas)
                 && (database.schemas.is_none()
                     || matches!(database.schemas, Some(Loadable::Idle | Loadable::Failed(_))));
         }
@@ -1908,7 +2028,11 @@ impl AppView {
                     format!("seq-{connection_index}-{database_index}-{name}")
                 }
             },
-            (None, Some(database_index)) => match target.schema.as_deref() {
+            (None, Some(database_index)) => match target
+                .schema
+                .as_deref()
+                .filter(|_| !self.lists_schemas_flat(connection_index))
+            {
                 Some(schema) => format!("schema-{connection_index}-{database_index}-{schema}"),
                 None => format!("db-{connection_index}-{database_index}"),
             },
@@ -2087,7 +2211,7 @@ impl AppView {
                     }
                 }
                 view.completion_generation = view.completion_generation.wrapping_add(1);
-                view.refresh_completion_catalog();
+                view.refresh_completion_catalog(cx);
                 view.notify_object_pane(cx);
                 view.finish_object_refresh(connection_index, database_index, !failed, cx);
                 view.invalidate_info(cx);
@@ -2144,7 +2268,7 @@ impl AppView {
                 }
                 // The completion's table details show these comments; they arrive after the names
                 // did, so the catalog has to be rebuilt now.
-                view.refresh_completion_catalog();
+                view.refresh_completion_catalog(cx);
                 view.notify_object_pane(cx);
                 cx.notify();
             });
@@ -2462,6 +2586,7 @@ impl AppView {
             connection_name,
             connection_id,
             database,
+            schema: None,
             table,
             is_view,
             key_status,

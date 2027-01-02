@@ -4,8 +4,8 @@
 //! directory where connections, queries, backups and the session are stored), the 外观 page (theme,
 //! interface fonts and the panel Ctrl + wheel zoom), the 编辑器 page (a live preview, font family,
 //! font size, the Ctrl + wheel zoom and the line-number / word-wrap toggles), the 表格 page (grid
-//! display, save behaviour and table-designer options), the SQL 执行 page (statement limit and
-//! stop-on-error), the 快捷键 page (every keyboard command) and 关于. Every page has its own
+//! display, save behaviour and table-designer options), the SQL 执行 page (statement limit,
+//! stop-on-error and query row limit), the 快捷键 page (every keyboard command) and 关于. Every page has its own
 //! 恢复默认 button; the footer's 全部恢复默认 resets every page. Every edit is staged and only
 //! applied on 确定, so 取消 discards them — and 确定 pushes the 编辑器 settings into the editors
 //! that are already open instead of leaving them for the next tab. Like the Export/Import/User
@@ -52,7 +52,9 @@ fn font_family_options(
 
 /// The font sizes offered by the editor size dropdown, in px. Also the ladder the query editor's
 /// Ctrl + wheel zoom steps along (see `AppView::zoom_editor_font`).
-pub(super) const EDITOR_FONT_SIZES: &[u32] = &[10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24];
+pub(super) const EDITOR_FONT_SIZES: &[f32] = &[
+    10.0, 11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0,
+];
 
 /// The SQL sample shown in the editor page's live preview.
 const EDITOR_PREVIEW_SQL: &str = "SELECT u.id, u.name\nFROM users u\nORDER BY u.id LIMIT 5;";
@@ -118,15 +120,6 @@ fn theme_from_value(value: &str) -> ThemeSetting {
     }
 }
 
-/// The 关于 page's update sources: the GitHub release page and its CNB mirror. Both serve the same
-/// manifest.
-fn update_source_options() -> Vec<ComboOption> {
-    vec![
-        ComboOption::new(UpdateSource::Github.value(), "GitHub"),
-        ComboOption::new(UpdateSource::Cnb.value(), "CNB"),
-    ]
-}
-
 fn font_option_value(family: &str) -> String {
     if family.is_empty() {
         DEFAULT_FONT_VALUE.to_string()
@@ -146,7 +139,7 @@ fn font_from_value(value: &str) -> String {
 fn editor_size_options() -> Vec<ComboOption> {
     EDITOR_FONT_SIZES
         .iter()
-        .map(|size| ComboOption::new(size.to_string(), format!("{size}px")))
+        .map(|size| ComboOption::new(panel_size_value(*size), format!("{size}px")))
         .collect()
 }
 
@@ -431,13 +424,14 @@ impl AppView {
         self.options_preserve_object_search = self.preserve_object_search;
         self.options_restore_session = self.restore_session;
         self.options_single_click_open = self.single_click_open;
+        self.options_tree_group_schemas = self.tree_group_schemas;
         self.options_stop_on_error = self.stop_on_error;
-        self.options_update_source = self.update_source;
         self.options_data_dir = self.config.root().display().to_string();
         self.options_data_dir_error = None;
         self.options_data_dir_moving = false;
         self.options_data_dir_close = false;
         self.set_options_max_statements(self.max_statements_per_run.to_string(), cx);
+        self.set_options_query_row_limit(self.query_row_limit.to_string(), cx);
         self.recording_shortcut = None;
         self.ensure_shortcut_search(cx);
         self.ensure_language_combo(cx);
@@ -448,8 +442,6 @@ impl AppView {
         self.options_font_families = cx.text_system().all_font_names();
         self.ensure_editor_combos(cx);
         self.sync_editor_combos(cx);
-        self.ensure_update_source_combo(cx);
-        self.sync_update_source_combo(cx);
         self.ensure_data_dir_input(cx);
         self.set_options_data_dir(self.options_data_dir.clone(), cx);
         let weak = cx.weak_entity();
@@ -505,12 +497,6 @@ impl AppView {
         if self.options_data_dir_moving {
             return;
         }
-        // A 更新源 pick is only saved by 应用 / 确定. Closing without applying discards it, so the
-        // check it started must not keep describing the discarded host: re-check the saved source.
-        if self.options_update_source != self.update_source {
-            self.options_update_source = self.update_source;
-            self.start_update_check(false, true, cx);
-        }
         self.options_window = None;
         window.remove_window();
         cx.notify();
@@ -563,50 +549,6 @@ impl AppView {
                 }))
         });
         self.theme_combo = Some(combo);
-    }
-
-    /// Build the 关于 page's 更新源 dropdown on the first Options open, mirroring
-    /// `ensure_language_combo`. The choice is staged like every other Options setting and only
-    /// persisted on 确定, but picking another source re-checks at once so the status line describes
-    /// the host now selected instead of the previous check's.
-    fn ensure_update_source_combo(&mut self, cx: &mut Context<'_, Self>) {
-        if self.update_source_combo.is_some() {
-            return;
-        }
-        let theme = self.theme;
-        let weak = cx.weak_entity();
-        let selected = self.options_update_source.value();
-        let combo = cx.new(|cx| {
-            ComboBox::new(theme, update_source_options(), selected, 160.0, cx)
-                .field_width(120.0)
-                .height(28.0)
-                .text_size(12.5)
-                // Only GitHub and CNB: a search box over two rows is one click of friction.
-                .searchable(false)
-                .on_select(Rc::new(move |value, _window, cx| {
-                    let _ = weak.update(cx, |app, cx| {
-                        let source = UpdateSource::from_value(value);
-                        if app.options_update_source != source {
-                            app.options_update_source = source;
-                            // The dropdown sits right above the status; a switch must not leave
-                            // the previous source's "up to date" line claiming to be this one's.
-                            app.start_update_check(true, true, cx);
-                        }
-                        cx.notify();
-                    });
-                }))
-        });
-        self.update_source_combo = Some(combo);
-    }
-
-    /// Point the 更新源 dropdown at the staged value; the entity outlives 取消, so a reopened
-    /// Options window must not show the discarded choice.
-    pub(super) fn sync_update_source_combo(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(combo) = self.update_source_combo.clone() else {
-            return;
-        };
-        let selected = self.options_update_source.value().to_string();
-        combo.update(cx, |combo, cx| combo.set_selected(selected, cx));
     }
 
     /// Build the 快捷键 page's search box on the first open; its text filters the command list by
@@ -667,7 +609,7 @@ impl AppView {
         }
         if self.editor_size_combo.is_none() {
             let weak = cx.weak_entity();
-            let selected = self.options_editor_font_size.to_string();
+            let selected = panel_size_value(self.options_editor_font_size);
             let combo = cx.new(|cx| {
                 ComboBox::new(theme, editor_size_options(), selected, 120.0, cx)
                     .field_width(88.0)
@@ -776,7 +718,7 @@ impl AppView {
             });
         }
         if let Some(combo) = self.editor_size_combo.clone() {
-            let selected = self.options_editor_font_size.to_string();
+            let selected = panel_size_value(self.options_editor_font_size);
             combo.update(cx, |combo, cx| {
                 combo.set_options(editor_size_options(), cx);
                 combo.set_selected(selected, cx);
@@ -913,6 +855,112 @@ impl AppView {
         self.set_options_data_dir(self.config.home().display().to_string(), cx);
     }
 
+    pub(super) fn choose_queries_dir(&mut self, cx: &mut Context<'_, Self>) {
+        let weak = cx.weak_entity();
+        let config = self.config.clone();
+        let runtime = self.runtime.clone();
+        let has_queries = !self.query_files.is_empty();
+        cx.spawn(async move |_, cx| {
+            let Some(folder) = AsyncFileDialog::new()
+                .set_title(t!("query.folder.title"))
+                .pick_folder()
+                .await
+            else {
+                return;
+            };
+            let path = folder.path().to_path_buf();
+            let old = config.queries_dir();
+            let should_copy = if has_queries && old.exists() {
+                rfd::AsyncMessageDialog::new()
+                    .set_title(t!("query.folder.title"))
+                    .set_description(
+                        t!(
+                            "query.folder.copy_prompt",
+                            path = path.display().to_string()
+                        )
+                        .to_string(),
+                    )
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    .await
+                    == rfd::MessageDialogResult::Yes
+            } else {
+                false
+            };
+            let copied = if should_copy {
+                match runtime
+                    .spawn_blocking({
+                        let config = config.clone();
+                        let path = path.clone();
+                        move || config.copy_queries_to(&path)
+                    })
+                    .await
+                {
+                    Ok(Ok(counts)) => Some(counts),
+                    Ok(Err(error)) => {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.error_dialog = Some(error.to_string());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.error_dialog = Some(error.to_string());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = weak.update(cx, |app, cx| {
+                app.set_queries_dir(Some(path), cx);
+                if let Some((copied, skipped)) = copied {
+                    app.toast(
+                        ToastKind::Success,
+                        t!(
+                            "query.folder.copy_result",
+                            copied = copied,
+                            skipped = skipped
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_queries_dir(&mut self, path: Option<PathBuf>, cx: &mut Context<'_, Self>) {
+        if let Some(path) = path.as_ref()
+            && let Err(error) = std::fs::create_dir_all(path)
+        {
+            self.error_dialog = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(path) = path.as_ref() {
+            let probe = path.join(format!(".rustgrid-write-check-{}", std::process::id()));
+            if let Err(error) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+            {
+                self.error_dialog = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+            let _ = std::fs::remove_file(probe);
+        }
+        self.queries_dir = path;
+        self.persist_settings();
+        self.refresh_query_files(cx);
+        cx.notify();
+    }
+
     /// Apply the footer's 应用 / 确定. A staged data-directory change moves the user data on the
     /// blocking pool first, because the backup tree can be large; the other settings are applied
     /// once the store has been re-rooted.
@@ -993,6 +1041,15 @@ impl AppView {
         };
         self.config = Arc::new(store);
         let new_root = self.config.root().to_path_buf();
+        let moved_query_dir = self
+            .queries_dir
+            .as_ref()
+            .and_then(|path| path.strip_prefix(&old_root).ok())
+            .map(|relative| new_root.join(relative));
+        if let Some(path) = moved_query_dir {
+            self.queries_dir = Some(path);
+            self.persist_settings();
+        }
         self.options_data_dir = new_root.display().to_string();
         self.options_data_dir_error = None;
         if let Some(input) = self.options_data_dir_input.clone() {
@@ -1066,8 +1123,10 @@ impl AppView {
         self.preserve_object_search = self.options_preserve_object_search;
         self.restore_session = self.options_restore_session;
         self.single_click_open = self.options_single_click_open;
+        if self.options_tree_group_schemas != self.tree_group_schemas {
+            self.set_tree_group_schemas(self.options_tree_group_schemas, cx);
+        }
         self.stop_on_error = self.options_stop_on_error;
-        self.update_source = self.options_update_source;
         // The 编辑器 settings reach the editors that are already open, not only the next one: the
         // font is rendered from the wrapper's options every frame, and 显示行号 / 自动换行 are
         // pushed into each editor's state here.
@@ -1075,6 +1134,9 @@ impl AppView {
         // An empty or invalid entry keeps the current limit.
         if let Ok(limit) = self.options_max_statements.trim().parse::<u32>() {
             self.max_statements_per_run = limit;
+        }
+        if let Ok(limit) = self.options_query_row_limit.trim().parse::<u32>() {
+            self.query_row_limit = limit;
         }
         self.recording_shortcut = None;
         // Re-bind every command: the previously bound keystrokes are shadowed by a `NoAction`
@@ -1271,16 +1333,19 @@ impl AppView {
                         .child(options_section_label(self.options_section)),
                 ),
             )
-            .child(self.win_button(
-                "options-reset-page",
-                t!("options.reset_page").to_string(),
-                ButtonKind::Normal,
-                cx.listener(|this, _event, _window, cx| {
-                    let section = this.options_section;
-                    this.reset_options_page(section, cx);
-                    cx.notify();
-                }),
-            ));
+            // 关于 has nothing to reset.
+            .when(self.options_section != OptionsSection::About, |header| {
+                header.child(self.win_button(
+                    "options-reset-page",
+                    t!("options.reset_page").to_string(),
+                    ButtonKind::Normal,
+                    cx.listener(|this, _event, _window, cx| {
+                        let section = this.options_section;
+                        this.reset_options_page(section, cx);
+                        cx.notify();
+                    }),
+                ))
+            });
 
         let column = div()
             .flex()
@@ -1866,6 +1931,29 @@ impl AppView {
                     .child(
                         toggle_row(
                             theme,
+                            "options-tree-group-schemas",
+                            t!("options.general.tree_group_schemas").to_string(),
+                            Some(t!("options.general.tree_group_schemas_hint").to_string()),
+                            self.options_tree_group_schemas,
+                            true,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            self.copy_label_menu(
+                                t!("options.general.tree_group_schemas").to_string(),
+                                cx,
+                            ),
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.options_tree_group_schemas = !this.options_tree_group_schemas;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        toggle_row(
+                            theme,
                             "options-preserve-object-search",
                             t!("options.general.preserve_object_search").to_string(),
                             Some(t!("options.general.preserve_object_search_hint").to_string()),
@@ -1892,6 +1980,57 @@ impl AppView {
                 theme,
                 t!("options.data.location").to_string(),
             ))
+            .child(section_label(theme, t!("query.folder.title").to_string()))
+            .child(
+                settings_card(theme).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme.text_muted))
+                                .child(self.config.queries_dir().display().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(self.win_button(
+                                    "queries-folder-browse",
+                                    t!("query.folder.change").to_string(),
+                                    ButtonKind::Normal,
+                                    cx.listener(|this, _, _, cx| this.choose_queries_dir(cx)),
+                                ))
+                                .child(self.win_button(
+                                    "queries-folder-open",
+                                    t!("query.folder.open").to_string(),
+                                    ButtonKind::Normal,
+                                    cx.listener(|this, _, _, cx| {
+                                        let path = this.config.queries_dir();
+                                        let _ = std::fs::create_dir_all(&path);
+                                        super::backup::reveal_in_file_manager(&path);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.win_button(
+                                    "queries-folder-reset",
+                                    t!("query.folder.reset").to_string(),
+                                    if self.queries_dir.is_some() {
+                                        ButtonKind::Normal
+                                    } else {
+                                        ButtonKind::Disabled
+                                    },
+                                    cx.listener(|this, _, _, cx| this.set_queries_dir(None, cx)),
+                                )),
+                        ),
+                ),
+            )
             .child(
                 settings_card(theme).child(
                     div()
@@ -2191,7 +2330,7 @@ impl AppView {
             )
     }
 
-    /// The SQL 执行 page: the statement limit and stop-on-error behaviour.
+    /// The SQL 执行 page: the statement limit and stop-on-error behaviour, and the query row limit.
     fn options_execution_body(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = self.theme;
         let max_statements_row = setting_row(
@@ -2213,6 +2352,32 @@ impl AppView {
         // Pointed out (from the query's statement-limit notice): an accent frame.
         .when(
             self.options_highlight == Some(OPTIONS_MAX_STATEMENTS),
+            |row| {
+                row.rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(theme.primary))
+                    .bg(rgba(theme.primary << 8 | 0x1f))
+            },
+        );
+        let query_row_limit_row = setting_row(
+            OPTIONS_QUERY_ROW_LIMIT,
+            theme,
+            t!("options.general.query_row_limit").to_string(),
+            Some(t!("options.general.query_row_limit_hint").to_string()),
+            div()
+                .w(px(80.0))
+                .flex_none()
+                .children(self.options_query_row_limit_input.clone())
+                .into_any_element(),
+            true,
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            self.copy_label_menu(t!("options.general.query_row_limit").to_string(), cx),
+        )
+        // Pointed out (from the query's row-limit notice): an accent frame.
+        .when(
+            self.options_highlight == Some(OPTIONS_QUERY_ROW_LIMIT),
             |row| {
                 row.rounded(px(6.0))
                     .border_1()
@@ -2249,6 +2414,11 @@ impl AppView {
                     })),
                 ),
             )
+            .child(section_label(
+                theme,
+                t!("options.execution.query").to_string(),
+            ))
+            .child(settings_card(theme).child(query_row_limit_row))
     }
 
     /// Stage the statement limit and show it in its field (built on first use).
@@ -2275,13 +2445,37 @@ impl AppView {
         self.options_max_statements_input = Some(input);
     }
 
+    /// Stage the query row limit and show it in its field (built on first use).
+    fn set_options_query_row_limit(&mut self, value: String, cx: &mut Context<'_, Self>) {
+        self.options_query_row_limit = value.clone();
+        if let Some(input) = self.options_query_row_limit_input.clone() {
+            input.update(cx, |input, cx| input.set_text(value, cx));
+            return;
+        }
+        let theme = self.theme;
+        let weak = cx.weak_entity();
+        let input = cx.new(move |cx| {
+            TextInput::new(theme, value, TextInputOptions::default(), cx).on_change(Rc::new(
+                move |text, _window, cx| {
+                    // Keep only the digits, so the field always holds a valid count.
+                    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                    let _ = weak.update(cx, |app, cx| {
+                        app.options_query_row_limit = digits;
+                        cx.notify();
+                    });
+                },
+            ))
+        });
+        self.options_query_row_limit_input = Some(input);
+    }
+
     /// The 编辑器 page: a live preview plus the editor settings.
     fn options_editor_body(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = self.theme;
         let preview_meta = format!(
             "{} · {}px",
             resolve_editor_font(&self.options_editor_font_family),
-            self.options_editor_font_size
+            panel_size_value(self.options_editor_font_size)
         );
         div()
             .flex()
@@ -2428,7 +2622,7 @@ impl AppView {
                 },
             ));
         }
-        let size = self.options_editor_font_size.clamp(8, 48) as f32;
+        let size = self.options_editor_font_size.clamp(8.0, 48.0);
         div()
             .id("options-editor-preview")
             .w_full()
@@ -2452,7 +2646,6 @@ impl AppView {
     fn options_changed(&self) -> bool {
         self.options_language != self.language
             || self.options_theme != self.theme_setting
-            || self.options_update_source != self.update_source
             || self.options_editor_font_family != self.editor_font_family
             || self.options_editor_font_size != self.editor_font_size
             || self.options_nav_font_family != self.nav_font_family
@@ -2473,6 +2666,7 @@ impl AppView {
             || self.options_preserve_object_search != self.preserve_object_search
             || self.options_restore_session != self.restore_session
             || self.options_single_click_open != self.single_click_open
+            || self.options_tree_group_schemas != self.tree_group_schemas
             || self.options_stop_on_error != self.stop_on_error
             || self.options_data_dir_changed()
             || self
@@ -2480,6 +2674,23 @@ impl AppView {
                 .trim()
                 .parse::<u32>()
                 .is_ok_and(|limit| limit != self.max_statements_per_run)
+            || self
+                .options_query_row_limit
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|limit| limit != self.query_row_limit)
+    }
+
+    /// Switch between grouping objects by schema and one flat list of qualified names. Persists at
+    /// once, like the sidebar button that calls it; an unchanged value does nothing.
+    pub(super) fn set_tree_group_schemas(&mut self, group: bool, cx: &mut Context<'_, Self>) {
+        if self.tree_group_schemas == group {
+            return;
+        }
+        self.tree_group_schemas = group;
+        self.tree_grouping_changed(cx);
+        self.persist_settings();
+        cx.notify();
     }
 
     /// Restore one page's staged options to their built-in defaults. Nothing is applied until
@@ -2490,6 +2701,7 @@ impl AppView {
                 self.options_language = detect_system_language();
                 self.options_restore_session = true;
                 self.options_single_click_open = false;
+                self.options_tree_group_schemas = true;
                 self.options_preserve_object_search = true;
                 self.restore_default_data_dir(cx);
                 self.sync_language_combo(cx);
@@ -2527,15 +2739,13 @@ impl AppView {
                     rustgrid_config::DEFAULT_MAX_STATEMENTS.to_string(),
                     cx,
                 );
+                self.set_options_query_row_limit("0".to_string(), cx);
             }
             OptionsSection::Shortcuts => {
                 self.options_shortcuts.clear();
                 self.recording_shortcut = None;
             }
-            OptionsSection::About => {
-                self.options_update_source = UpdateSource::default();
-                self.sync_update_source_combo(cx);
-            }
+            OptionsSection::About => {}
         }
     }
 
@@ -2663,6 +2873,9 @@ fn is_function_key(key: &str) -> bool {
 
 /// The element id of the statement-limit setting, so other views can point it out.
 pub(super) const OPTIONS_MAX_STATEMENTS: &str = "options-max-statements";
+
+/// The element id of the query row-limit setting, so other views can point it out.
+pub(super) const OPTIONS_QUERY_ROW_LIMIT: &str = "options-query-row-limit";
 
 /// A section's name in the Options navigation.
 fn options_section_label(section: OptionsSection) -> String {

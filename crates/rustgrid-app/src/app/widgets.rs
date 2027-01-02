@@ -53,6 +53,9 @@ impl AppView {
 pub(super) fn error_text(error: &Error) -> String {
     match error {
         Error::AuthenticationRequired => t!("error.authentication_required").to_string(),
+        Error::RemoteServerMissing { os, arch } => {
+            t!("error.remote_server_missing", os = os, arch = arch).to_string()
+        }
         _ => error.to_string(),
     }
 }
@@ -118,8 +121,49 @@ impl AppView {
         let os = cx.platform_info().os;
 
         match target {
+            ContextTarget::QuerySnippets(index) => {
+                let index = *index;
+                let language = self.snippet_language(index);
+                let mut group = None;
+                for snippet in sql_snippets::snippets(language) {
+                    if group.replace(snippet.group) != Some(snippet.group) {
+                        items = items.child(PopupMenuItem::label(
+                            t!(snippet.group.label_key()).to_string(),
+                        ));
+                    }
+                    items = items.child(
+                        self.context_item_shortcut(
+                            snippet.trigger,
+                            snippet.label(language),
+                            matches!(language, sql_snippets::SnippetLanguage::Sql(_))
+                                .then(|| snippet.trigger.to_string()),
+                            cx.listener(move |this, _event, window, cx| {
+                                this.context_menu = None;
+                                this.insert_snippet(index, snippet, window, cx);
+                            }),
+                        ),
+                    );
+                }
+            }
+            ContextTarget::RecentSqlFiles => {
+                for path in &self.recent_sql_files {
+                    let path = path.clone();
+                    let label = self.recent_sql_label(&path);
+                    items = items.child(self.context_item(
+                        "recent-sql-file",
+                        label,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.open_recent_sql_file(path.clone(), cx);
+                        }),
+                    ));
+                }
+            }
             ContextTarget::Connection(index) => {
                 let index = *index;
+                let connection_id = self
+                    .connections
+                    .get(index)
+                    .map(|node| node.profile.id.clone());
                 let status = self.connections.get(index).map(|node| &node.status);
                 let connected = matches!(status, Some(ConnectionStatus::Connected(_)));
                 let connecting = matches!(status, Some(ConnectionStatus::Connecting));
@@ -153,6 +197,46 @@ impl AppView {
                             this.request_disconnect(index, cx);
                         }),
                     ));
+                }
+
+                if let Some(connection_id) = connection_id {
+                    for workspace in &self.workspaces.workspaces {
+                        if workspace
+                            .connection_ids
+                            .iter()
+                            .any(|id| id == &connection_id)
+                        {
+                            continue;
+                        }
+                        let workspace_id = workspace.id.clone();
+                        let connection_id = connection_id.clone();
+                        let label =
+                            t!("workspace.add_connection_to", name = workspace.name.clone())
+                                .to_string();
+                        items = items.child(self.context_item(
+                            format!("connection-workspace-{}", workspace.id),
+                            label,
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.context_menu = None;
+                                this.add_connection_to_workspace(&workspace_id, &connection_id, cx);
+                            }),
+                        ));
+                    }
+                    if self.active_workspace().is_some_and(|workspace| {
+                        workspace
+                            .connection_ids
+                            .iter()
+                            .any(|id| id == &connection_id)
+                    }) {
+                        items = items.child(self.context_item(
+                            "connection-workspace-remove",
+                            t!("workspace.remove_connection").to_string(),
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.context_menu = None;
+                                this.remove_connection_from_active_workspace(&connection_id, cx);
+                            }),
+                        ));
+                    }
                 }
 
                 items = items
@@ -216,6 +300,21 @@ impl AppView {
                         this.open_new_query_for_connection(index, cx);
                     }),
                 ));
+                items = if connected {
+                    items.child(self.context_item(
+                        "ctx-command-line",
+                        t!("main.command_line").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_command_line(index, None, cx);
+                        }),
+                    ))
+                } else {
+                    items.child(self.context_item_disabled(
+                        "ctx-command-line",
+                        t!("main.command_line").to_string(),
+                    ))
+                };
 
                 items = items.child(PopupMenuItem::separator());
                 items =
@@ -519,6 +618,14 @@ impl AppView {
                         cx.listener(move |this, _event, _window, cx| {
                             this.context_menu = None;
                             this.open_new_query_for_database(ci, di, cx);
+                        }),
+                    ))
+                    .child(self.context_item(
+                        "db-command-line",
+                        t!("main.command_line").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_command_line(ci, Some(di), cx);
                         }),
                     ));
                 if key_value {
@@ -1550,6 +1657,27 @@ impl AppView {
             }
             ContextTarget::QueryFile { index } => {
                 let index = *index;
+                for workspace in &self.workspaces.workspaces {
+                    if self.query_files.get(index).is_some_and(|file| {
+                        file.workspace_id.as_deref() == Some(workspace.id.as_str())
+                    }) {
+                        continue;
+                    }
+                    let workspace_id = workspace.id.clone();
+                    let label =
+                        t!("workspace.copy_query_to", name = workspace.name.clone()).to_string();
+                    items = items.child(self.context_item(
+                        format!("queryfile-workspace-{}", workspace.id),
+                        label,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.add_query_file_to_workspace(index, &workspace_id, cx);
+                        }),
+                    ));
+                }
+                if !self.workspaces.workspaces.is_empty() {
+                    items = items.child(PopupMenuItem::separator());
+                }
                 items = items
                     .child(self.context_item(
                         "queryfile-ctx-open",

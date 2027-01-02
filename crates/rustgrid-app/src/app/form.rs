@@ -57,14 +57,20 @@ impl AppView {
             .as_ref()
             .map(missing_tunnel_fields)
             .unwrap_or_default();
-        if missing.is_empty() && tunnel_missing.is_empty() {
+        let remote_missing = self
+            .form
+            .as_ref()
+            .is_some_and(ConnectionForm::remote_host_missing);
+        if missing.is_empty() && tunnel_missing.is_empty() && !remote_missing {
             self.form_errors.clear();
             self.form_tunnel_errors.clear();
+            self.form_remote_errors = false;
             return false;
         }
         self.cancel_test_attempt();
         let general_has_error = !missing.is_empty();
         let tunnel_has_error = !tunnel_missing.is_empty();
+        self.form_remote_errors = remote_missing;
         self.form_errors = missing.into_iter().collect();
         self.form_tunnel_errors = tunnel_missing;
         // Validate the page the user is looking at first: stay on it when it is the one with the
@@ -78,8 +84,10 @@ impl AppView {
         let target = match current {
             ConnectionPage::General if general_has_error => ConnectionPage::General,
             ConnectionPage::Tunnel if tunnel_has_error => ConnectionPage::Tunnel,
+            ConnectionPage::Remote if remote_missing => ConnectionPage::Remote,
             _ if general_has_error => ConnectionPage::General,
             _ if tunnel_has_error => ConnectionPage::Tunnel,
+            _ if remote_missing => ConnectionPage::Remote,
             _ => current,
         };
         if let Some(form) = self.form.as_mut() {
@@ -135,7 +143,8 @@ impl AppView {
             } else {
                 Some(form.password.clone())
             };
-            let password_saved = form.save_password && password.is_some();
+            let password_saved = form.save_password
+                && (password.is_some() || !form.settings.remote.secret.is_empty());
             (form.to_profile(), password, password_saved)
         };
 
@@ -209,6 +218,15 @@ impl AppView {
             return;
         };
 
+        let settings = match self.resolve_remote(profile.clone()) {
+            Ok(resolved) => resolved.settings,
+            Err(message) => {
+                self.test_status = TestStatus::Failed(message);
+                cx.notify();
+                return;
+            }
+        };
+
         let generation = self.begin_test_attempt();
         cx.notify();
 
@@ -220,10 +238,11 @@ impl AppView {
             password: password.clone(),
             database: profile.database.clone(),
             options: profile.options.clone(),
-            settings: profile.settings.clone(),
+            settings,
         };
         let runtime = self.runtime.clone();
-        let join = runtime.spawn(async move { driver.connect(&config).await });
+        let join =
+            runtime.spawn(async move { rustgrid_remote::connect(driver.as_ref(), &config).await });
         self.test_abort = Some(join.abort_handle());
         cx.spawn(async move |this, cx| {
             let result = match join.await {
@@ -255,6 +274,8 @@ impl AppView {
                             expanded: true,
                         });
                         let index = view.connections.len() - 1;
+
+                        view.add_connection_to_active_workspace(&profile_id, cx);
 
                         let target_group = view.pending_group.take();
                         view.add_connection_to_tree(profile_id, target_group);
@@ -300,6 +321,15 @@ impl AppView {
             return;
         };
 
+        let settings = match self.resolve_remote(profile.clone()) {
+            Ok(resolved) => resolved.settings,
+            Err(message) => {
+                self.test_status = TestStatus::Failed(message);
+                cx.notify();
+                return;
+            }
+        };
+
         let generation = self.begin_test_attempt();
         self.db_sql_anchor = 0;
         self.db_sql_cursor = 0;
@@ -313,10 +343,11 @@ impl AppView {
             password,
             database: profile.database.clone(),
             options: profile.options.clone(),
-            settings: profile.settings.clone(),
+            settings,
         };
         let runtime = self.runtime.clone();
-        let join = runtime.spawn(async move { driver.connect(&config).await });
+        let join =
+            runtime.spawn(async move { rustgrid_remote::connect(driver.as_ref(), &config).await });
         self.test_abort = Some(join.abort_handle());
         cx.spawn(async move |this, cx| {
             let status = match join.await {
@@ -384,7 +415,10 @@ pub(super) fn connection_transport_matches(
         old.name.clear();
         new.name.clear();
     }
-    format!("{old:?}") == format!("{new:?}") && node.password == *password
+    // `Debug` leaves the SSH secret out, so it is compared on its own.
+    old.settings == new.settings
+        && format!("{old:?}") == format!("{new:?}")
+        && node.password == *password
 }
 
 /// The required fields of the active tunnel layer that are empty. The window edits a single layer

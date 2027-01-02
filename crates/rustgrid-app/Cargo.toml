@@ -26,6 +26,7 @@ rustgrid-redis.workspace = true
 rustgrid-mongodb.workspace = true
 rustgrid-odbc = { workspace = true, optional = true }
 rustgrid-config.workspace = true
+rustgrid-remote.workspace = true
 gpui.workspace = true
 gpui-kit.workspace = true
 lsp-types.workspace = true
@@ -33,6 +34,8 @@ ropey.workspace = true
 unicode-width.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+schemars.workspace = true
 rust-i18n.workspace = true
 sqlparser.workspace = true
 sqlformat.workspace = true
@@ -44,6 +47,7 @@ encoding_rs.workspace = true
 base64.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
+rmcp.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rfd.workspace = true
@@ -74,5 +78,6 @@ windows.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+rmcp = { workspace = true, features = ["client"] }
 # UI tests render the SQL editor in a real (headless) gpui-kit window.
 gpui-kit = { workspace = true, features = ["test-support"] }

@@ -20,6 +20,8 @@ use lsp_types::{
 use ropey::Rope;
 use rustgrid_core::DriverDialect;
 
+use crate::app::sql_diagnostics::first_word;
+use crate::app::sql_snippets::{self, SnippetLanguage};
 use crate::sql;
 
 /// One column in the catalog: its name, type and comment.
@@ -27,8 +29,12 @@ pub(crate) type CatalogColumn = (String, String, String);
 
 /// The catalog completion draws on, keyed by connection index. `AppView` replaces this snapshot
 /// whenever the loaded catalogs change.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CompletionCatalog {
+    /// Databases whose schema and table lists both finished loading.
+    pub loaded_databases: std::collections::HashSet<(usize, String)>,
+    /// `(connection index, database)` → loaded schema names (including empty schemas).
+    pub schemas: HashMap<(usize, String), Vec<String>>,
     /// `(connection index, database)` → table names.
     pub tables: HashMap<(usize, String), Vec<String>>,
     /// `(connection index, database, table)` → the table's comment, for the completion detail.
@@ -362,9 +368,14 @@ impl CompletionProvider for SqlCompletionProvider {
         // explicit `text_edit` overrides that range with the real identifier fragment
         // (`prefix_start..offset`).
         let range = replacement_range(text, &context, offset);
+        let starts_statement = starts_statement(&sql_text, &context, dialect);
+        let indent = sql_snippets::indent_at(&sql_text, context.prefix_start).to_string();
         let respond = move |source: &CompletionSource, context: &sql::SqlCompletionContext| {
-            let mut items = build_items(source, context);
+            let mut items = build_items_at(source, context, starts_statement);
             prepare_items(&mut items, range);
+            if starts_statement {
+                expand_snippets(&mut items, dialect, &indent);
+            }
             CompletionResponse::Array(items)
         };
 
@@ -447,7 +458,8 @@ impl CompletionProvider for SqlCompletionProvider {
 
 /// The completion groups, in the order the popup lists them: the fields of the statement at hand,
 /// then the language's everyday words, then the user's own tables — Navicat's order, where the most
-/// used keyword leads the table names — then the rest of the language.
+/// used keyword leads the table names — then the rest of the language. In a table-name slot
+/// (`FROM |`) the user's tables lead instead, since that is what the caret is asking for.
 const GROUP_COLUMNS: u8 = 0;
 const GROUP_COMMON_KEYWORDS: u8 = 1;
 const GROUP_TABLES: u8 = 2;
@@ -459,6 +471,8 @@ const GROUP_SCOPE: u8 = 5;
 const GROUP_OTHER_TABLES: u8 = 6;
 /// Clause keywords that fit right after a table reference (`FROM t w` -> `WHERE`).
 const GROUP_CLAUSE_KEYWORDS: u8 = 7;
+/// Where a statement starts: whole statements to fill in, right after the everyday keywords.
+const GROUP_SNIPPETS: u8 = 8;
 
 /// What kind of slot the caret is in, which decides how candidate groups are ranked.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,6 +481,9 @@ enum CompletionPosition {
     General,
     /// A column is expected (`SELECT |`, `WHERE |`, ...): fields of the statement's tables lead.
     Column,
+    /// A table name is expected (`FROM |`, `JOIN |`, `FROM a, |`): the user's tables lead the
+    /// keywords once the fragment is being typed (the empty slot lists tables only).
+    Table,
     /// A clause is expected after a table reference (`FROM t |`): clause keywords lead.
     Clause,
 }
@@ -511,11 +528,16 @@ const CLAUSE_KEYWORDS: &[&str] = &[
 
 /// The rank of a group in the popup. Where a column is expected (`SELECT |`, `WHERE |`, ...), the
 /// statement's columns and its own tables / aliases come first and the rest of the catalog's tables
-/// last; where a clause is expected after a table reference, clause keywords lead; where a table
-/// is expected (`FROM |`), Navicat's order holds.
+/// last; where a table name is expected (`FROM |`), the user's tables lead the keywords; where a
+/// clause is expected after a table reference, clause keywords lead; elsewhere Navicat's order
+/// holds.
 fn group_rank(group: u8, position: CompletionPosition) -> u8 {
     match position {
-        CompletionPosition::General => group,
+        CompletionPosition::General => match group {
+            GROUP_SNIPPETS => 2,
+            GROUP_COLUMNS | GROUP_COMMON_KEYWORDS => group,
+            _ => group + 1,
+        },
         CompletionPosition::Column => match group {
             GROUP_COLUMNS => 0,
             GROUP_SCOPE => 1,
@@ -523,6 +545,13 @@ fn group_rank(group: u8, position: CompletionPosition) -> u8 {
             GROUP_FUNCTIONS => 3,
             GROUP_KEYWORDS => 4,
             _ => 5,
+        },
+        CompletionPosition::Table => match group {
+            GROUP_TABLES => 0,
+            GROUP_COMMON_KEYWORDS => 1,
+            GROUP_KEYWORDS => 2,
+            GROUP_FUNCTIONS => 3,
+            _ => 4,
         },
         CompletionPosition::Clause => match group {
             GROUP_CLAUSE_KEYWORDS => 0,
@@ -547,22 +576,30 @@ fn keeps_build_order(group: u8) -> bool {
     )
 }
 
+/// Schema-qualified tables listed for a typed fragment after `FROM`.
+const MAX_QUALIFIED_TABLES: usize = 200;
+
 /// Build the completion items for a caret context, ordering columns → everyday keywords → tables →
-/// other keywords → functions and de-duplicating by `(label, detail)`.
+/// other keywords → functions and de-duplicating by `(label, detail)`; in a table-name slot the
+/// tables lead instead.
 ///
 /// A candidate matches by what the user typed anywhere in its name — exactly, as a prefix, inside
 /// it or as a loose subsequence ([`match_quality`]) — so `as` finds the table `wms_asn` and `wsn`
 /// still does. The closest matches lead; at equal quality the order above holds, which is Navicat's:
 /// the everyday keyword the caret is most likely asking for (`SELECT` for `se`) leads the user's
-/// table names. Where a column is expected, every matching field of the statement leads the
+/// table names. After `FROM`/`JOIN` the user's tables lead the keywords (`FROM u` lists `users`
+/// above `UPDATE`). Where a column is expected, every matching field of the statement leads the
 /// keywords even when the fragment appears inside the field name (`WHERE tab` lists
 /// `sub_table_name` above `TABLE`).
 ///
 /// Under a selected schema a table/function is offered by its bare name, so the typed fragment
 /// matches and accepting it does not append the schema.
-fn build_items(
+///
+/// `starts_statement` adds the snippets: they are whole statements.
+fn build_items_at(
     source: &CompletionSource,
     context: &sql::SqlCompletionContext,
+    starts_statement: bool,
 ) -> Vec<CompletionItem> {
     if context.suppress {
         return Vec::new();
@@ -581,6 +618,69 @@ fn build_items(
     let column_kind = CompletionItemKind::FIELD;
 
     let mut items: Vec<(u8, CompletionItem)> = Vec::new();
+
+    // Schema-aware engines start a fresh object position with schemas. Accepting one naturally
+    // leaves the trailing dot in the editor and the next request is scoped to that schema.
+    if scope.supports_schemas
+        && table_position
+        && qualifier.is_none()
+        && let (Some(connection), Some(database)) = (connection, scope.database.as_deref())
+        && let Some(schemas) = catalog.schemas.get(&(connection, database.to_string()))
+    {
+        let mut schemas = schemas.clone();
+        schemas.sort_by_key(|schema| {
+            !scope
+                .schema
+                .as_deref()
+                .is_some_and(|selected| selected.eq_ignore_ascii_case(schema))
+        });
+        for schema in schemas {
+            if match_quality(&schema, &context.prefix).is_none() {
+                continue;
+            }
+            let label = quote_identifier_if_needed(&schema, scope.dialect);
+            items.push((
+                GROUP_TABLES,
+                completion_item(&format!("{label}."), "schema", CompletionItemKind::MODULE),
+            ));
+        }
+        // A fragment of a table's own name finds it too, always written with its schema.
+        if !context.prefix.is_empty()
+            && let Some(names) = catalog.tables.get(&(connection, database.to_string()))
+        {
+            let mut tables: Vec<_> = names
+                .iter()
+                .filter_map(|name| {
+                    let object = name
+                        .split_once('.')
+                        .map_or(name.as_str(), |(_, object)| object);
+                    let quality = match_quality(object, &context.prefix)?;
+                    let selected = scope
+                        .schema
+                        .as_deref()
+                        .is_some_and(|schema| name_in_schema(name, schema));
+                    Some((quality, !selected, name))
+                })
+                .collect();
+            tables.sort();
+            tables.truncate(MAX_QUALIFIED_TABLES);
+            for (_, _, name) in tables {
+                let key = (connection, database.to_string(), name.clone());
+                let comment = catalog.table_comments.get(&key).map(String::as_str);
+                let (detail, tooltip) = table_detail(comment, database, false);
+                let kind = if catalog.view_tables.contains(&key) {
+                    CompletionItemKind::INTERFACE
+                } else {
+                    CompletionItemKind::CLASS
+                };
+                let label = quote_table_completion(name, scope.dialect);
+                let mut item = completion_item(&label, &detail, kind);
+                item.documentation = tooltip.map(Documentation::String);
+                items.push((GROUP_TABLES, item));
+            }
+        }
+        return items.into_iter().map(|(_, item)| item).collect();
+    }
 
     // 1. Columns: from the statement's referenced tables, or the qualifier's table. A table-name
     // position (the statement's own `FROM` is about to be completed) never offers columns.
@@ -661,7 +761,18 @@ fn build_items(
             if *conn != connection {
                 continue;
             }
-            if let Some(qualifier) = qualifier
+            if scope.supports_schemas {
+                let expected_database = if context.qualifier.len() > 1 {
+                    context.qualifier.first().map(String::as_str)
+                } else {
+                    scope.database.as_deref()
+                };
+                if expected_database
+                    .is_some_and(|expected| !database.eq_ignore_ascii_case(expected))
+                {
+                    continue;
+                }
+            } else if let Some(qualifier) = qualifier
                 && !database.eq_ignore_ascii_case(qualifier)
             {
                 continue;
@@ -673,7 +784,14 @@ fn build_items(
                 continue;
             }
             for name in names {
+                if scope.supports_schemas
+                    && let Some(qualifier) = qualifier
+                    && !name_in_schema(name, qualifier)
+                {
+                    continue;
+                }
                 if qualifier.is_none()
+                    && !scope.supports_schemas
                     && let Some(schema) = &scope.schema
                     && !name_in_schema(name, schema)
                 {
@@ -682,10 +800,29 @@ fn build_items(
                 tables.push((name.clone(), database.clone()));
             }
         }
-        tables.sort();
+        if scope.supports_schemas {
+            tables.sort_by_key(|(name, _)| {
+                !scope
+                    .schema
+                    .as_deref()
+                    .is_some_and(|schema| name_in_schema(name, schema))
+            });
+        } else {
+            tables.sort();
+        }
         tables.dedup();
         for (name, database) in tables {
-            let label = display_name(&name, scope.schema.as_deref());
+            let label = if scope.supports_schemas && qualifier.is_none() {
+                quote_table_completion(&name, scope.dialect)
+            } else if scope.supports_schemas {
+                // The schema is already typed, whichever one the toolbar has selected.
+                let object = name
+                    .split_once('.')
+                    .map_or(name.as_str(), |(_, object)| object);
+                quote_identifier_if_needed(object, scope.dialect)
+            } else {
+                display_name(&name, scope.schema.as_deref())
+            };
             // Inside the editor's own database every table carries the same database name, so the
             // comment is what helps pick one; a table from another loaded database keeps that name
             // (unless the caret already typed it as the qualifier).
@@ -790,10 +927,27 @@ fn build_items(
         }
     }
 
+    if starts_statement && !context.prefix.is_empty() {
+        let language = SnippetLanguage::Sql(scope.dialect);
+        for snippet in sql_snippets::snippets(language) {
+            if snippet.is_statement() {
+                let mut item = completion_item(
+                    snippet.trigger,
+                    &snippet.label(language),
+                    CompletionItemKind::SNIPPET,
+                );
+                item.data = Some(snippet.trigger.into());
+                items.push((GROUP_SNIPPETS, item));
+            }
+        }
+    }
+
     let position = if clause_position {
         CompletionPosition::Clause
     } else if column_position {
         CompletionPosition::Column
+    } else if table_position {
+        CompletionPosition::Table
     } else {
         CompletionPosition::General
     };
@@ -1099,6 +1253,62 @@ fn prepare_items(items: &mut [CompletionItem], range: Range) {
     }
 }
 
+/// Whether the fragment being typed is the first word of its statement.
+fn starts_statement(
+    text: &str,
+    context: &sql::SqlCompletionContext,
+    dialect: DriverDialect,
+) -> bool {
+    let mysql = dialect == DriverDialect::Mysql;
+    !context.suppress
+        && context.qualifier.is_empty()
+        && sql::run_statement_ranges(text, mysql, dialect)
+            .into_iter()
+            .any(|range| {
+                let word = first_word(&text[range.clone()], mysql);
+                range.start + word.start == context.prefix_start
+            })
+}
+
+/// Make the snippet items insert their statement instead of their label.
+fn expand_snippets(items: &mut [CompletionItem], dialect: DriverDialect, indent: &str) {
+    let language = SnippetLanguage::Sql(dialect);
+    let snippets = sql_snippets::snippets(language);
+    for item in items {
+        let trigger = item.data.take();
+        let Some(trigger) = trigger.as_ref().and_then(|data| data.as_str()) else {
+            continue;
+        };
+        if let Some(snippet) = snippets.iter().find(|snippet| snippet.trigger == trigger)
+            && let Some(CompletionTextEdit::Edit(edit)) = &mut item.text_edit
+        {
+            edit.new_text = snippet.expand(language, indent).text;
+        }
+    }
+}
+
+/// Completion candidates for the command-line prompt: the same context analysis, catalog and
+/// ranking as the SQL editor, returned as `(prefix_start, [(label, detail)])`.
+pub(crate) fn cli_completions(
+    source: &CompletionSource,
+    text: &str,
+    offset: usize,
+) -> (usize, Vec<(String, String)>) {
+    let dialect = source.scope.read().expect("completion scope lock").dialect;
+    let context = sql::completion_context(text, offset, dialect);
+    if context.suppress {
+        return (context.prefix_start, Vec::new());
+    }
+    let items = build_items_at(source, &context, false);
+    (
+        context.prefix_start,
+        items
+            .into_iter()
+            .map(|item| (item.label, item.detail.unwrap_or_default()))
+            .collect(),
+    )
+}
+
 /// The muted detail after a column's completion label, matching the compact editor style:
 /// `[type] table  #comment` (for example `[varchar] public.gen_table  #表名称`). The type is
 /// reduced to its base name (`character varying(200)` -> `varchar`, `bigint(20)` -> `bigint`,
@@ -1221,6 +1431,40 @@ fn display_name(name: &str, schema: Option<&str>) -> String {
     name.to_string()
 }
 
+fn quote_table_completion(name: &str, dialect: DriverDialect) -> String {
+    match name.split_once('.') {
+        Some((schema, object)) => format!(
+            "{}.{}",
+            quote_identifier_if_needed(schema, dialect),
+            quote_identifier_if_needed(object, dialect)
+        ),
+        None => quote_identifier_if_needed(name, dialect),
+    }
+}
+
+fn quote_identifier_if_needed(name: &str, dialect: DriverDialect) -> String {
+    let mut chars = name.chars();
+    let simple = chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+        && chars.all(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric());
+    let folds_when_unquoted = match dialect {
+        DriverDialect::Postgres => name.chars().any(char::is_uppercase),
+        DriverDialect::Oracle => name.chars().any(char::is_lowercase),
+        _ => false,
+    };
+    if simple
+        && !folds_when_unquoted
+        && !sql::keywords()
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(name))
+    {
+        name.to_string()
+    } else {
+        dialect.quote_identifier(name)
+    }
+}
+
 /// Resolve a single-part qualifier (`alias` or `table` or `database`) to its referenced table.
 fn resolve_qualified_table<'a>(
     context: &'a sql::SqlCompletionContext,
@@ -1264,6 +1508,83 @@ fn replacement_range(text: &Rope, context: &sql::SqlCompletionContext, offset: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_items(
+        source: &CompletionSource,
+        context: &sql::SqlCompletionContext,
+    ) -> Vec<CompletionItem> {
+        build_items_at(source, context, false)
+    }
+
+    #[test]
+    fn snippets_are_offered_only_where_a_statement_starts() {
+        let source = empty_catalog_source();
+        let offered = |text: &str| {
+            let dialect = DriverDialect::Mysql;
+            let context = sql::completion_context(text, text.len(), dialect);
+            let start = starts_statement(text, &context, dialect);
+            let items = build_items_at(&source, &context, start);
+            items
+                .iter()
+                .position(|item| item.kind == Some(CompletionItemKind::SNIPPET))
+                .map(|snippet| {
+                    items
+                        .iter()
+                        .position(|item| item.label == "SELECT")
+                        .unwrap()
+                        < snippet
+                })
+        };
+        for text in ["sel", "SELECT 1;\n  sel", "-- nota\nsel"] {
+            assert_eq!(offered(text), Some(true), "{text}");
+        }
+        for text in [
+            "SELECT * FROM sel",
+            "SELECT sel",
+            "SELECT 1 FROM t WHERE sel",
+            "-- sel",
+            "'sel",
+        ] {
+            assert_eq!(offered(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn cli_completions_follow_the_typed_table_and_column_prefix() {
+        let mut catalog = CompletionCatalog::default();
+        catalog.tables.insert(
+            (0, "appdb".to_string()),
+            vec!["orders".to_string(), "users".to_string()],
+        );
+        catalog.columns.insert(
+            (0, "appdb".to_string(), "orders".to_string()),
+            vec![
+                ("id".to_string(), "bigint".to_string(), String::new()),
+                (
+                    "updated_at".to_string(),
+                    "datetime".to_string(),
+                    String::new(),
+                ),
+            ],
+        );
+        let source = CompletionSource::new(Arc::new(std::sync::RwLock::new(catalog)));
+        *source.scope.write().unwrap() = CompletionScope {
+            connection_index: Some(0),
+            database: Some("appdb".to_string()),
+            dialect: DriverDialect::Mysql,
+            ..CompletionScope::default()
+        };
+
+        let sql = "SELECT * FROM ord";
+        let (start, items) = cli_completions(&source, sql, sql.len());
+        assert_eq!(start, "SELECT * FROM ".len());
+        assert!(items.iter().any(|(label, _)| label == "orders"));
+
+        let sql = "SELECT * FROM orders WHERE up";
+        let (start, items) = cli_completions(&source, sql, sql.len());
+        assert_eq!(start, sql.len() - 2);
+        assert!(items.iter().any(|(label, _)| label == "updated_at"));
+    }
 
     #[test]
     fn replacement_range_covers_the_typed_identifier() {
@@ -1365,6 +1686,133 @@ mod tests {
             dialect: DriverDialect::Generic,
             key_value: false,
         }
+    }
+
+    #[test]
+    fn fresh_schema_table_position_offers_loaded_schemas_selected_first() {
+        let mut catalog = CompletionCatalog::default();
+        catalog.schemas.insert(
+            (0, "appdb".into()),
+            vec!["dbo".into(), "CyD".into(), "empty".into()],
+        );
+        let source = CompletionSource::new(Arc::new(std::sync::RwLock::new(catalog))).with_scope(
+            Some(0),
+            Some("appdb".into()),
+            Some("CyD".into()),
+            true,
+            DriverDialect::SqlServer,
+            false,
+        );
+        let labels =
+            labels_for_dialect_text(&source, "SELECT * FROM ", 14, DriverDialect::SqlServer);
+        assert_eq!(labels, vec!["CyD.", "dbo.", "[empty]."]);
+    }
+
+    #[test]
+    fn schema_qualified_completion_keeps_schema_tables_bare_after_the_dot() {
+        let mut catalog = CompletionCatalog::default();
+        catalog.tables.insert(
+            (0, "appdb".into()),
+            vec!["CyD.Matriz".into(), "dbo.Users".into()],
+        );
+        let source = CompletionSource::new(Arc::new(std::sync::RwLock::new(catalog))).with_scope(
+            Some(0),
+            Some("appdb".into()),
+            Some("CyD".into()),
+            true,
+            DriverDialect::SqlServer,
+            false,
+        );
+        let labels =
+            labels_for_dialect_text(&source, "SELECT * FROM CyD.", 19, DriverDialect::SqlServer);
+        assert_eq!(labels, vec!["Matriz"]);
+    }
+
+    #[test]
+    fn a_table_fragment_offers_the_table_with_its_schema() {
+        let mut catalog = CompletionCatalog::default();
+        catalog
+            .schemas
+            .insert((0, "appdb".into()), vec!["dbo".into(), "CyD".into()]);
+        catalog.tables.insert(
+            (0, "appdb".into()),
+            vec!["dbo.Matriz".into(), "CyD.Matriz".into(), "dbo.Users".into()],
+        );
+        let source = CompletionSource::new(Arc::new(std::sync::RwLock::new(catalog))).with_scope(
+            Some(0),
+            Some("appdb".into()),
+            Some("CyD".into()),
+            true,
+            DriverDialect::SqlServer,
+            false,
+        );
+        let labels =
+            |sql: &str| labels_for_dialect_text(&source, sql, sql.len(), DriverDialect::SqlServer);
+        assert_eq!(
+            labels("SELECT * FROM Mat"),
+            vec!["CyD.Matriz", "dbo.Matriz"]
+        );
+        // The schema typed is not the selected one: it must not be repeated.
+        assert_eq!(labels("SELECT * FROM dbo."), vec!["Users", "Matriz"]);
+    }
+
+    #[test]
+    fn typed_schema_prefixes_are_offered_before_table_names_in_table_positions() {
+        let mut catalog = CompletionCatalog::default();
+        catalog.schemas.insert(
+            (0, "appdb".into()),
+            vec!["CyD".into(), "sales".into(), "empty".into()],
+        );
+        let source = CompletionSource::new(Arc::new(std::sync::RwLock::new(catalog))).with_scope(
+            Some(0),
+            Some("appdb".into()),
+            Some("sales".into()),
+            true,
+            DriverDialect::SqlServer,
+            false,
+        );
+        for sql in [
+            "SELECT * FROM C",
+            "SELECT * FROM users JOIN C",
+            "UPDATE C",
+            "INSERT INTO C",
+            "DELETE FROM C",
+        ] {
+            let labels = labels_for_dialect_text(&source, sql, sql.len(), DriverDialect::SqlServer);
+            assert_eq!(labels, vec!["CyD."], "{sql}");
+        }
+    }
+
+    #[test]
+    fn qualified_table_completion_preserves_dots_inside_object_names() {
+        assert_eq!(
+            quote_table_completion("CyD.Name.With.Dots", DriverDialect::SqlServer),
+            "CyD.[Name.With.Dots]"
+        );
+    }
+
+    #[test]
+    fn identifier_quoting_preserves_names_that_engine_folding_would_change() {
+        assert_eq!(
+            quote_identifier_if_needed("CyD", DriverDialect::Postgres),
+            "\"CyD\""
+        );
+        assert_eq!(
+            quote_identifier_if_needed("sales", DriverDialect::Oracle),
+            "\"sales\""
+        );
+        assert_eq!(
+            quote_identifier_if_needed("Sales", DriverDialect::Oracle),
+            "\"Sales\""
+        );
+        assert_eq!(
+            quote_identifier_if_needed("SALES", DriverDialect::Oracle),
+            "SALES"
+        );
+        assert_eq!(
+            quote_identifier_if_needed("cyd", DriverDialect::Postgres),
+            "cyd"
+        );
     }
 
     fn table(database: Option<&str>, name: &str) -> sql::SqlTableRef {
@@ -1814,20 +2262,81 @@ mod tests {
     }
 
     #[test]
-    fn the_everyday_keyword_leads_the_table_names() {
-        // Navicat's order: what the user is writing leads the objects.
+    fn a_table_leads_the_keywords_after_from() {
+        // Issue #169: typing the first letter of a table after FROM offered keywords (UPDATE,
+        // UNION, ...) before the tables. A table-name slot asks for a table, so tables lead.
         let source = catalog_source(&["sequence", "user_search"], &[]);
         let labels = labels_for(&source, "SELECT * FROM se");
         assert_eq!(
             labels.first().map(String::as_str),
-            Some("SELECT"),
-            "`se` must lead with SELECT, not the `sequence` table: {labels:?}"
+            Some("sequence"),
+            "`FROM se` must lead with the `sequence` table: {labels:?}"
         );
-        let table = labels.iter().position(|label| label == "sequence");
-        let keyword = labels.iter().position(|label| label == "SEED");
+        let table = labels.iter().position(|label| label == "sequence").unwrap();
+        let keyword = labels
+            .iter()
+            .position(|label| label == "SELECT")
+            .expect("SELECT keyword");
+        assert!(table < keyword, "the table leads the keyword: {labels:?}");
+
+        let labels = labels_for(&source, "SELECT * FROM u");
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("user_search"),
+            "{labels:?}"
+        );
+        let table = labels
+            .iter()
+            .position(|label| label == "user_search")
+            .unwrap();
+        let keyword = labels
+            .iter()
+            .position(|label| label == "UPDATE")
+            .expect("UPDATE keyword");
+        assert!(table < keyword, "the table leads the keyword: {labels:?}");
+
+        // Outside a table-name slot the everyday keyword still leads the table names.
+        let labels = labels_for(&source, "SELECT se");
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("SELECT"),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn a_comma_separated_second_table_offers_its_fields() {
+        // Issue #169: `FROM a, b` only knew `a`, so `b.` in WHERE offered no columns.
+        let source = catalog_source(
+            &["orders", "customers"],
+            &[
+                ("orders", &["order_no", "customer_id"]),
+                ("customers", &["customer_id", "name"]),
+            ],
+        );
+        let labels = labels_for(&source, "SELECT * FROM orders, customers WHERE customers.");
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("customer_id"),
+            "{labels:?}"
+        );
+        assert!(labels.iter().any(|label| label == "name"), "{labels:?}");
         assert!(
-            matches!((table, keyword), (Some(table), Some(keyword)) if table < keyword),
-            "the table names follow the everyday keywords: {labels:?}"
+            !labels.iter().any(|label| label == "order_no"),
+            "only the qualified table's fields are offered: {labels:?}"
+        );
+
+        // An unqualified WHERE offers the fields of every table in the FROM list.
+        let labels = labels_for(&source, "SELECT * FROM orders, customers WHERE ");
+        assert!(labels.iter().any(|label| label == "order_no"), "{labels:?}");
+        assert!(labels.iter().any(|label| label == "name"), "{labels:?}");
+
+        // After the comma in FROM the caret is naming another table, so tables lead.
+        let labels = labels_for(&source, "SELECT * FROM orders, cust");
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("customers"),
+            "{labels:?}"
         );
     }
 
