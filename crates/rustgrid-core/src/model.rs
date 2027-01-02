@@ -52,7 +52,7 @@ pub struct ConnectionProfile {
     pub settings: ConnectionOptions,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     pub driver: DriverId,
     pub host: String,
@@ -62,6 +62,41 @@ pub struct ConnectionConfig {
     pub database: Option<String>,
     pub options: BTreeMap<String, String>,
     pub settings: ConnectionOptions,
+}
+
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let options: BTreeMap<_, _> = self
+            .options
+            .iter()
+            .map(|(key, value)| {
+                let secret = [
+                    "password",
+                    "passwd",
+                    "passphrase",
+                    "pwd",
+                    "secret",
+                    "token",
+                    "credential",
+                    "api_key",
+                    "apikey",
+                ]
+                .iter()
+                .any(|needle| key.to_ascii_lowercase().contains(needle));
+                (key, if secret { "<redacted>" } else { value.as_str() })
+            })
+            .collect();
+        f.debug_struct("ConnectionConfig")
+            .field("driver", &self.driver)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("database", &self.database)
+            .field("options", &options)
+            .field("settings", &self.settings)
+            .finish()
+    }
 }
 
 /// A named SQL query saved by the user. Queries are filed under a connection (by profile id, so

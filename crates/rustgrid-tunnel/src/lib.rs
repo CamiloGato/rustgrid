@@ -18,7 +18,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+pub mod host_key;
 pub mod remote;
+use host_key::{HostKeyRefusal, HostKeyVerifier, KnownHosts};
 
 /// A boxed, bidirectional byte stream (a TCP socket, an SSH channel, or a proxied socket).
 trait ByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -39,10 +41,23 @@ impl Tunnel {
         target_host: String,
         target_port: u16,
     ) -> Result<Self, String> {
+        let verifier = KnownHosts::user()
+            .map_err(|e| format!("could not configure SSH host-key verification: {e:?}"))?;
+        Self::start_with_verifier(layers, target_host, target_port, Arc::new(verifier)).await
+    }
+
+    /// Start a tunnel with a caller-provided SSH host-key policy.
+    pub async fn start_with_verifier(
+        layers: Vec<TunnelLayer>,
+        target_host: String,
+        target_port: u16,
+        verifier: Arc<dyn HostKeyVerifier>,
+    ) -> Result<Self, String> {
         // Open the first remote stream eagerly so handshake/proxy errors (bad credentials,
         // unsupported algorithms, unreachable target) reach the user instead of surfacing later as
         // a generic EOF from the database driver. The stream is reused by the first local client.
-        let first_stream = open_stream(&layers, (&target_host, target_port)).await?;
+        let first_stream =
+            open_stream(&layers, (&target_host, target_port), verifier.clone()).await?;
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|error| format!("could not start the tunnel listener: {error}"))?;
@@ -59,11 +74,12 @@ impl Tunnel {
                 };
                 let layers = layers.clone();
                 let target_host = target_host.clone();
+                let verifier = verifier.clone();
                 let stream = first_stream.take();
                 tokio::spawn(async move {
                     let remote = match stream {
                         Some(stream) => Ok(stream),
-                        None => open_stream(&layers, (&target_host, target_port)).await,
+                        None => open_stream(&layers, (&target_host, target_port), verifier).await,
                     };
                     if let Ok(mut remote) = remote {
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
@@ -88,7 +104,11 @@ impl Drop for Tunnel {
 }
 
 /// Dial the first layer, then hand the socket off through every layer until it reaches `target`.
-async fn open_stream(layers: &[TunnelLayer], target: (&str, u16)) -> Result<Stream, String> {
+async fn open_stream(
+    layers: &[TunnelLayer],
+    target: (&str, u16),
+    verifier: Arc<dyn HostKeyVerifier>,
+) -> Result<Stream, String> {
     let first = &layers[0];
     let tcp = TcpStream::connect((first.host.as_str(), first.port))
         .await
@@ -107,7 +127,7 @@ async fn open_stream(layers: &[TunnelLayer], target: (&str, u16)) -> Result<Stre
             .map(|next| (next.host.as_str(), next.port))
             .unwrap_or(target);
         stream = match layer.kind {
-            TunnelKind::Ssh => ssh_handshake(stream, layer, next).await?,
+            TunnelKind::Ssh => ssh_handshake(stream, layer, next, verifier.clone()).await?,
             TunnelKind::Socks5 => socks5_connect(stream, layer, next).await?,
             TunnelKind::Http => http_connect(stream, layer, next).await?,
         };
@@ -115,18 +135,32 @@ async fn open_stream(layers: &[TunnelLayer], target: (&str, u16)) -> Result<Stre
     Ok(stream)
 }
 
-/// The russh client handler. It accepts any host key; the connection is still encrypted, but the
-/// server identity is not pinned.
-struct Client;
+struct Client {
+    verifier: Arc<dyn HostKeyVerifier>,
+    host: String,
+    port: u16,
+    refusal: Arc<std::sync::Mutex<Option<HostKeyRefusal>>>,
+}
 
 impl russh::client::Handler for Client {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        match self
+            .verifier
+            .verify(&self.host, self.port, server_public_key)
+        {
+            Ok(()) => Ok(true),
+            Err(refusal) => {
+                if let Ok(mut slot) = self.refusal.lock() {
+                    *slot = Some(refusal);
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -171,29 +205,45 @@ impl AsyncWrite for SshStream {
     }
 }
 
-/// Build the russh client config. Modern algorithms stay first; legacy names are appended as
-/// fallbacks so older SSH servers (OpenSSH < 7, older Dropbear, network devices) can still be
-/// reached. Without these, servers offering only SHA-1 KEX/MAC or CBC ciphers fail every
-/// connection with "No common ... algorithm".
-fn ssh_client_config() -> Arc<russh::client::Config> {
+/// Build an SSH config. Legacy SHA-1 and CBC fallbacks can be retained after russh defaults for
+/// older SSH servers; disable them when a caller requires modern algorithms only.
+pub fn ssh_client_config(
+    legacy_algorithms: bool,
+    recorded: &[String],
+) -> Arc<russh::client::Config> {
     let mut preferred = russh::Preferred::default();
-    preferred.kex.to_mut().extend([
-        russh::kex::ECDH_SHA2_NISTP256,
-        russh::kex::ECDH_SHA2_NISTP384,
-        russh::kex::ECDH_SHA2_NISTP521,
-        russh::kex::DH_G14_SHA1,
-        russh::kex::DH_GEX_SHA1,
-        russh::kex::DH_G1_SHA1,
-    ]);
-    preferred.cipher.to_mut().extend([
-        russh::cipher::AES_128_CBC,
-        russh::cipher::AES_192_CBC,
-        russh::cipher::AES_256_CBC,
-    ]);
-    preferred
-        .mac
-        .to_mut()
-        .extend([russh::mac::HMAC_SHA1, russh::mac::HMAC_SHA1_ETM]);
+    if !recorded.is_empty() {
+        let mut keys = preferred.key.to_vec();
+        keys.sort_by_key(|algorithm| {
+            let name = algorithm.to_string();
+            recorded
+                .iter()
+                .position(|saved| {
+                    saved == &name || (saved == "ssh-rsa" && name.starts_with("rsa-sha2-"))
+                })
+                .unwrap_or(usize::MAX)
+        });
+        preferred.key = std::borrow::Cow::Owned(keys);
+    }
+    if legacy_algorithms {
+        preferred.kex.to_mut().extend([
+            russh::kex::ECDH_SHA2_NISTP256,
+            russh::kex::ECDH_SHA2_NISTP384,
+            russh::kex::ECDH_SHA2_NISTP521,
+            russh::kex::DH_G14_SHA1,
+            russh::kex::DH_GEX_SHA1,
+            russh::kex::DH_G1_SHA1,
+        ]);
+        preferred.cipher.to_mut().extend([
+            russh::cipher::AES_128_CBC,
+            russh::cipher::AES_192_CBC,
+            russh::cipher::AES_256_CBC,
+        ]);
+        preferred
+            .mac
+            .to_mut()
+            .extend([russh::mac::HMAC_SHA1, russh::mac::HMAC_SHA1_ETM]);
+    }
     Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(30)),
         preferred,
@@ -206,14 +256,34 @@ async fn ssh_handshake(
     stream: Stream,
     layer: &TunnelLayer,
     target: (&str, u16),
+    verifier: Arc<dyn HostKeyVerifier>,
 ) -> Result<Stream, String> {
-    let config = ssh_client_config();
-    let mut session = russh::client::connect_stream(config, stream, Client)
+    let config = ssh_client_config(true, &verifier.recorded_algorithms(&layer.host, layer.port));
+    let refusal = Arc::new(std::sync::Mutex::new(None));
+    let handler = Client {
+        verifier: verifier.clone(),
+        host: layer.host.clone(),
+        port: layer.port,
+        refusal: refusal.clone(),
+    };
+    let mut session = russh::client::connect_stream(config, stream, handler)
         .await
-        .map_err(|error| format!("SSH handshake failed: {error}"))?;
+        .map_err(|error| {
+            let refusal = refusal.lock().ok().and_then(|mut r| r.take());
+            refusal.map_or_else(
+                || format!("SSH handshake failed: {error}"),
+                |r| host_key_error(&layer.host, layer.port, r),
+            )
+        })?;
 
     let auth = if layer.auth == TunnelAuth::KeyFile {
-        let key = russh::keys::load_secret_key(layer.key_path.trim(), None)
+        // Try without the passphrase first: a saved password must not break an unencrypted key.
+        let path = layer.key_path.trim();
+        let key = russh::keys::load_secret_key(path, None)
+            .or_else(|error| match layer.password.as_str() {
+                "" => Err(error),
+                passphrase => russh::keys::load_secret_key(path, Some(passphrase)),
+            })
             .map_err(|error| format!("could not read the SSH key {}: {error}", layer.key_path))?;
         let hash = session
             .best_supported_rsa_hash()
@@ -251,6 +321,20 @@ async fn ssh_handshake(
         stream: channel.into_stream(),
         _session: session,
     }))
+}
+
+fn host_key_error(host: &str, port: u16, refusal: HostKeyRefusal) -> String {
+    match refusal {
+        HostKeyRefusal::Unknown { fingerprint } => format!(
+            "unknown SSH host key for {host}:{port} ({fingerprint}); the key could not be trusted"
+        ),
+        HostKeyRefusal::Changed { fingerprint } => format!(
+            "SSH host key changed for {host}:{port}: offered {fingerprint}. If this change is expected, remove the recorded line for this host from known_hosts and reconnect."
+        ),
+        HostKeyRefusal::Other(reason) => {
+            format!("SSH host-key verification failed for {host}:{port}: {reason}")
+        }
+    }
 }
 
 /// Perform an HTTP `CONNECT` handshake through an HTTP proxy / tunnel.
@@ -418,7 +502,7 @@ mod tests {
 
     #[test]
     fn ssh_config_keeps_modern_algorithms_first_and_appends_legacy_fallbacks() {
-        let config = ssh_client_config();
+        let config = ssh_client_config(true, &[]);
         let defaults = russh::Preferred::default();
 
         assert_eq!(
@@ -455,5 +539,189 @@ mod tests {
         for name in [russh::mac::HMAC_SHA1, russh::mac::HMAC_SHA1_ETM] {
             assert!(config.preferred.mac.contains(&name), "missing mac {name:?}");
         }
+    }
+
+    #[test]
+    fn ssh_config_can_disable_legacy_algorithms() {
+        let config = ssh_client_config(false, &[]);
+        let defaults = russh::Preferred::default();
+        assert_eq!(config.preferred.kex, defaults.kex);
+        assert_eq!(config.preferred.cipher, defaults.cipher);
+        assert_eq!(config.preferred.mac, defaults.mac);
+    }
+
+    use russh::keys::ssh_key::LineEnding;
+    use russh::keys::{Algorithm, EcdsaCurve, PrivateKey, PublicKey};
+    use russh::server::{Auth, Msg, Session};
+
+    /// Accepts the password `secret` or one public key, and echoes every forwarded connection.
+    struct EchoServer(Option<PublicKey>);
+
+    impl russh::server::Handler for EchoServer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+            Ok(if password == "secret" {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+
+        async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+            let allowed = self.0.as_ref().map(PublicKey::key_data) == Some(key.key_data());
+            Ok(if allowed {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<Msg>,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: u32,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            });
+            Ok(())
+        }
+    }
+
+    fn random_key(algorithm: Algorithm) -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), algorithm).unwrap()
+    }
+
+    async fn serve(listener: TcpListener, keys: Vec<PrivateKey>, client: Option<PublicKey>) {
+        let config = Arc::new(russh::server::Config {
+            keys,
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (config, client) = (config.clone(), client.clone());
+            tokio::spawn(async move {
+                if let Ok(session) =
+                    russh::server::run_stream(config, socket, EchoServer(client)).await
+                {
+                    let _ = session.await;
+                }
+            });
+        }
+    }
+
+    fn layer(port: u16) -> TunnelLayer {
+        TunnelLayer {
+            kind: TunnelKind::Ssh,
+            host: "127.0.0.1".into(),
+            port,
+            username: "tester".into(),
+            password: "secret".into(),
+            key_path: String::new(),
+            auth: TunnelAuth::Password,
+        }
+    }
+
+    async fn echo(layer: TunnelLayer, known_hosts: &std::path::Path) -> Result<(), String> {
+        let verifier = Arc::new(KnownHosts::new(known_hosts, true));
+        let tunnel = Tunnel::start_with_verifier(vec![layer], "db".into(), 1, verifier).await?;
+        let mut client = TcpStream::connect(("127.0.0.1", tunnel.local_port()))
+            .await
+            .unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut answer = [0; 4];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"ping");
+        Ok(())
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustgrid-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_learns_the_host_and_refuses_it_when_its_key_changes() {
+        let dir = scratch("host-key");
+        let known_hosts = dir.join("known_hosts");
+        let ecdsa = Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        };
+        let first = random_key(ecdsa.clone());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve(listener, vec![first.clone()], None));
+        echo(layer(port), &known_hosts).await.unwrap();
+        let recorded = std::fs::read_to_string(&known_hosts).unwrap();
+        assert!(recorded.starts_with(&format!("[127.0.0.1]:{port} ecdsa-sha2-nistp256 ")));
+        echo(layer(port), &known_hosts).await.unwrap();
+        server.abort();
+        let _ = server.await;
+
+        // A server that adds a more preferred algorithm is still recognised by the recorded one.
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let keys = vec![random_key(Algorithm::Ed25519), first];
+        let server = tokio::spawn(serve(listener, keys, None));
+        echo(layer(port), &known_hosts).await.unwrap();
+        server.abort();
+        let _ = server.await;
+
+        for algorithm in [ecdsa, Algorithm::Ed25519] {
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let server = tokio::spawn(serve(listener, vec![random_key(algorithm)], None));
+            let error = echo(layer(port), &known_hosts).await.unwrap_err();
+            assert!(error.contains("SSH host key changed"), "{error}");
+            server.abort();
+            let _ = server.await;
+        }
+        assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), recorded);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn key_files_work_with_and_without_a_passphrase() {
+        let dir = scratch("key-file");
+        let known_hosts = dir.join("known_hosts");
+        let client = random_key(Algorithm::Ed25519);
+        let plain = dir.join("plain");
+        let encrypted = dir.join("encrypted");
+        std::fs::write(&plain, client.to_openssh(LineEnding::LF).unwrap()).unwrap();
+        let locked = client.encrypt(&mut rand::rng(), "secret").unwrap();
+        std::fs::write(&encrypted, locked.to_openssh(LineEnding::LF).unwrap()).unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let allowed = client.public_key().clone();
+        let host = vec![random_key(Algorithm::Ed25519)];
+        let server = tokio::spawn(serve(listener, host, Some(allowed)));
+
+        for (path, password, works) in [
+            (&plain, "", true),
+            (&plain, "unrelated", true),
+            (&encrypted, "secret", true),
+            (&encrypted, "wrong", false),
+            (&encrypted, "", false),
+        ] {
+            let mut layer = layer(port);
+            layer.auth = TunnelAuth::KeyFile;
+            layer.key_path = path.display().to_string();
+            layer.password = password.into();
+            let result = echo(layer, &known_hosts).await;
+            assert_eq!(result.is_ok(), works, "{path:?} {password:?}: {result:?}");
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
