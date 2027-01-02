@@ -73,7 +73,7 @@ impl TunnelKind {
 
 /// One layer of a tunnel chain: the client connects to the first layer, which forwards to the
 /// second, and so on, with the last forwarding to the database server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelLayer {
     pub kind: TunnelKind,
     #[serde(default)]
@@ -90,6 +90,20 @@ pub struct TunnelLayer {
     /// How an SSH layer authenticates (ignored by the proxy kinds).
     #[serde(default)]
     pub auth: TunnelAuth,
+}
+
+impl std::fmt::Debug for TunnelLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelLayer")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("key_path", &self.key_path)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 /// How an SSH tunnel layer authenticates.
