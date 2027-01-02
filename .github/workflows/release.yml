@@ -34,8 +34,8 @@
 # `crates/rustgrid-app/src/app/update.rs`).
 #
 # Every archive also carries both `rustgrid-server-linux-*` binaries beside the app (at the root on
-# Windows and Linux, in `RustGrid.app/Contents/MacOS/` on macOS, before signing), because the app
-# looks for them next to its own executable. The server binaries are static musl ELF files and are
+# Windows and Linux, in `RustGrid.app/Contents/Resources/` on macOS, before signing), because the app
+# looks for them there. The server binaries are static musl ELF files and are
 # deliberately not UPX-packed: some hardened hosts refuse packed executables.
 #
 # The macOS bundle is ad-hoc signed only (no Developer ID, no notarization), so Gatekeeper still
@@ -383,9 +383,10 @@ jobs:
           rm -rf dist
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp "target/${{ matrix.target }}/release/RustGrid" "$app/Contents/MacOS/RustGrid"
-          # The servers sit beside the app executable, where the app looks for them. They go in
-          # before the signature below, so the seal covers them.
-          cp server-bin/rustgrid-server-linux-* "$app/Contents/MacOS/"
+          # The app looks for the servers in Resources. Beside the executable codesign takes them
+          # for unsigned code and refuses the bundle. They go in before the signature below, so the
+          # seal covers them.
+          cp server-bin/rustgrid-server-linux-* "$app/Contents/Resources/"
           sed "s/@VERSION@/${ver}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           sh packaging/macos/make-icns.sh crates/rustgrid-app/assets/logo_dock.png \
             "$app/Contents/Resources/AppIcon.icns"

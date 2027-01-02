@@ -65,13 +65,16 @@ fn main() {
     let config = Arc::new(
         rustgrid_config::ConfigStore::new().expect("failed to resolve the configuration directory"),
     );
-    rustgrid_remote::set_binary_dirs(vec![
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-            .unwrap_or_default(),
-        config.root().join("servers"),
-    ]);
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
+    let mut server_dirs = vec![app_dir.clone(), config.root().join("servers")];
+    if cfg!(target_os = "macos") {
+        // The bundle carries them here: signing refuses files that are not code beside the app.
+        server_dirs.push(app_dir.join("../Resources"));
+    }
+    rustgrid_remote::set_binary_dirs(server_dirs);
     install_crash_log(config.root());
     let runtime = Arc::new(Runtime::new());
 
