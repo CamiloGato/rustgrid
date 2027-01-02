@@ -29,6 +29,27 @@ fn announces_itself_and_exits_when_stdin_closes() {
     assert!(child.wait().unwrap().success());
 }
 
+/// The whole link goes at once when SSH dies, stderr included. Logging to it must not panic: that
+/// would end the process before the drivers stop their running statements.
+#[test]
+fn a_warning_after_the_link_is_lost_does_not_panic() {
+    use std::io::Write;
+    let mut child = server()
+        .arg("stdio")
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    // Half a frame, so that the server ends with a warning.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&[9, 0]).unwrap();
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
 #[test]
 fn reports_its_version_and_rejects_unknown_modes() {
     let version = server().arg("--version").output().unwrap();

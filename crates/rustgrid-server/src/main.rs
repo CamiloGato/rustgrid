@@ -81,6 +81,9 @@ async fn main() {
         )
         .with_writer(std::io::stderr)
         .with_ansi(false)
+        // Stderr is gone once the link is lost. Reporting that on stderr would panic, and abort the
+        // process before the drivers stop their running statements.
+        .log_internal_errors(false)
         .init();
     let served =
         rustgrid_remote::serve(builtin_registry(), tokio::io::stdin(), tokio::io::stdout()).await;
