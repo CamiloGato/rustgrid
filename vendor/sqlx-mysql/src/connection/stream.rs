@@ -18,6 +18,7 @@ pub struct MySqlStream<S = Box<dyn Socket>> {
     /// The greeting's full version string (`5.7.21-UDAL-DBPROXY-...`). The parsed tuple loses
     /// the vendor suffix that identifies MySQL-protocol middlewares.
     pub(crate) server_version_string: String,
+    pub(crate) connection_id: u32,
     pub(super) capabilities: Capabilities,
     pub(crate) sequence_id: u8,
     pub(crate) waiting: VecDeque<Waiting>,
@@ -63,6 +64,7 @@ impl<S: Socket> MySqlStream<S> {
             capabilities,
             server_version: (0, 0, 0),
             server_version_string: String::new(),
+            connection_id: 0,
             sequence_id: 0,
             socket: BufferedSocket::new(socket),
             is_tls: false,
@@ -220,6 +222,7 @@ impl<S: Socket> MySqlStream<S> {
             socket: self.socket.boxed(),
             server_version: self.server_version,
             server_version_string: self.server_version_string,
+            connection_id: self.connection_id,
             capabilities: self.capabilities,
             sequence_id: self.sequence_id,
             waiting: self.waiting,

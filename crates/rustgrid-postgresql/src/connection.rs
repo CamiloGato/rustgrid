@@ -76,6 +76,9 @@ pub struct PostgresConnection {
     schemas: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
     /// The server's catalog shape, derived once from its `server_version_num`.
     features: CatalogFeatures,
+    /// Whether the server has `pg_backend_pid()`. Asked on a connection of its own, because an
+    /// unknown function would abort a transaction the user left open.
+    cancellation_supported: tokio::sync::OnceCell<bool>,
     /// The tunnel forwarding this connection, kept alive for as long as the connection is.
     _tunnel: Option<rustgrid_tunnel::Tunnel>,
 }
@@ -98,6 +101,7 @@ impl PostgresConnection {
             pool_options,
             schemas: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             features: CatalogFeatures::from_version_num(server_version_num),
+            cancellation_supported: tokio::sync::OnceCell::new(),
             _tunnel: tunnel,
         }
     }
@@ -282,6 +286,82 @@ impl PostgresConnection {
         }
         let row = query.fetch_one(&pool).await.map_err(map_query_error)?;
         row.try_get::<i64, _>(0).map_err(map_query_error)
+    }
+}
+
+/// Owns the checked-out connection until the query has finished or cancellation has been sent.
+struct QueryGuard {
+    connection: Option<PoolConnection<Postgres>>,
+    options: sqlx::postgres::PgConnectOptions,
+    pid: Option<i32>,
+}
+
+impl QueryGuard {
+    async fn new(pool: &PgPool, supported: &tokio::sync::OnceCell<bool>) -> Result<Self> {
+        let options = (*pool.connect_options()).clone();
+        let can_cancel = *supported
+            .get_or_init(|| async {
+                use sqlx::Connection as _;
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut probe = sqlx::PgConnection::connect_with(&options).await?;
+                    sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                        .fetch_one(&mut probe)
+                        .await
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            })
+            .await;
+        let mut connection = pool.acquire().await.map_err(map_query_error)?;
+        let pid = if can_cancel {
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_optional(&mut *connection)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        Ok(Self {
+            connection: Some(connection),
+            options,
+            pid,
+        })
+    }
+    fn connection(&mut self) -> &mut sqlx::PgConnection {
+        self.connection.as_mut().unwrap()
+    }
+    fn finish(mut self) {
+        drop(self.connection.take());
+    }
+}
+
+impl Drop for QueryGuard {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        let connection = connection.detach();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let options = self.options.clone();
+            let pid = self.pid;
+            handle.spawn(async move {
+                use sqlx::Connection as _;
+                let _ = tokio::time::timeout(Duration::from_secs(3), async move {
+                    if let Some(pid) = pid
+                        && let Ok(mut cancel) = sqlx::PgConnection::connect_with(&options).await
+                    {
+                        let _ = sqlx::query("SELECT pg_cancel_backend($1)")
+                            .bind(pid)
+                            .execute(&mut cancel)
+                            .await;
+                        let _ = cancel.close().await;
+                    }
+                    let _ = connection.close().await;
+                })
+                .await;
+            });
+        }
     }
 }
 
@@ -534,7 +614,13 @@ impl Connection for PostgresConnection {
         for bind in &binds {
             query = query.bind(bind);
         }
-        let rows = query.fetch_all(&pool).await.map_err(map_query_error)?;
+        let mut guard = QueryGuard::new(&pool, &self.cancellation_supported).await?;
+        let rows = query
+            .fetch_all(guard.connection())
+            .await
+            .map_err(map_query_error);
+        guard.finish();
+        let rows = rows?;
 
         let mut decoded = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -738,8 +824,10 @@ impl Connection for PostgresConnection {
         sql: &str,
     ) -> Result<Vec<QueryResult>> {
         let pool = self.pool(database).await?;
-        let mut connection = pool.acquire().await.map_err(map_query_error)?;
-        collect_results(&mut connection, sql).await
+        let mut guard = QueryGuard::new(&pool, &self.cancellation_supported).await?;
+        let result = collect_results(guard.connection(), sql).await;
+        guard.finish();
+        result
     }
 
     async fn create_database(&self, name: &str, options: &DatabaseOptions) -> Result<()> {

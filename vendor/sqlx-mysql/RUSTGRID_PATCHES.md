@@ -70,6 +70,10 @@ it verbatim; every change since is listed here. Licence: MIT OR Apache-2.0 (the 
     also accepts plugin data that is not wrapped in the MySQL `AuthMoreData` `0x01` prefix
     (MariaDB's `caching_sha2_password` and some proxies send a bare `0x03`/`0x04` status and an
     unprefixed PEM public key).
+13. **The connection id from the greeting** (`src/connection/{stream,establish,tls,mod}.rs`).
+    `MySqlConnection::connection_id` gives the driver the target for `KILL QUERY` without a
+    `SELECT CONNECTION_ID()` before every statement, which would reset `ROW_COUNT()` and the
+    session's warnings.
 
 ## Removing it
 

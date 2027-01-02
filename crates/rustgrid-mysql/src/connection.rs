@@ -24,6 +24,56 @@ use sqlx::{MySql, MySqlConnection, MySqlPool, pool::PoolConnection};
 use crate::driver::is_unknown_system_variable;
 use crate::engine::Engine;
 
+/// Owns the checked-out connection while a statement runs. Dropping it unfinished stops the
+/// statement on the server; the connection is held until then, so its id cannot be reused.
+struct QueryGuard {
+    connection: Option<PoolConnection<MySql>>,
+    options: sqlx::mysql::MySqlConnectOptions,
+}
+
+impl QueryGuard {
+    async fn new(pool: &MySqlPool) -> Result<Self> {
+        Ok(Self {
+            connection: Some(pool.acquire().await.map_err(map_query_error)?),
+            options: (*pool.connect_options()).clone(),
+        })
+    }
+    fn connection(&mut self) -> &mut MySqlConnection {
+        self.connection.as_mut().unwrap()
+    }
+    fn finish(mut self) {
+        drop(self.connection.take());
+    }
+}
+
+impl Drop for QueryGuard {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        let connection = connection.detach();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let options = self.options.clone();
+            let id = connection.connection_id();
+            handle.spawn(async move {
+                use sqlx::Connection as _;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+                    if id != 0
+                        && let Ok(mut cancel) = MySqlConnection::connect_with(&options).await
+                    {
+                        let _ = sqlx::raw_sql(AssertSqlSafe(format!("KILL QUERY {id}")))
+                            .execute(&mut cancel)
+                            .await;
+                        let _ = cancel.close().await;
+                    }
+                    let _ = connection.close().await;
+                })
+                .await;
+            });
+        }
+    }
+}
+
 pub struct MysqlConnection {
     pub(crate) pool: MySqlPool,
     /// Which MySQL-protocol engine (MySQL, MariaDB or StarRocks) this connection targets.
@@ -1758,16 +1808,20 @@ impl Connection for MysqlConnection {
     }
 
     async fn execute_query(&self, database: Option<&str>, sql: &str) -> Result<QueryResult> {
-        let mut connection = self.pool.acquire().await.map_err(map_query_error)?;
-
-        if let Some(database) = database {
-            connection
-                .select_database(database)
-                .await
-                .map_err(map_query_error)?;
+        let mut guard = QueryGuard::new(&self.pool).await?;
+        let result = async {
+            if let Some(database) = database {
+                guard
+                    .connection()
+                    .select_database(database)
+                    .await
+                    .map_err(map_query_error)?;
+            }
+            execute_one(guard.connection(), &self.sql_for_server(database, sql)).await
         }
-
-        execute_one(&mut connection, &self.sql_for_server(database, sql)).await
+        .await;
+        guard.finish();
+        result
     }
 
     async fn execute_query_many(
@@ -1775,16 +1829,20 @@ impl Connection for MysqlConnection {
         database: Option<&str>,
         sql: &str,
     ) -> Result<Vec<QueryResult>> {
-        let mut connection = self.pool.acquire().await.map_err(map_query_error)?;
-
-        if let Some(database) = database {
-            connection
-                .select_database(database)
-                .await
-                .map_err(map_query_error)?;
+        let mut guard = QueryGuard::new(&self.pool).await?;
+        let result = async {
+            if let Some(database) = database {
+                guard
+                    .connection()
+                    .select_database(database)
+                    .await
+                    .map_err(map_query_error)?;
+            }
+            fetch_results(guard.connection(), &self.sql_for_server(database, sql)).await
         }
-
-        fetch_results(&mut connection, &self.sql_for_server(database, sql)).await
+        .await;
+        guard.finish();
+        result
     }
 
     async fn create_database(&self, name: &str, options: &DatabaseOptions) -> Result<()> {

@@ -1163,3 +1163,75 @@ async fn sequences_round_trip() {
         .await;
     connection.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live PostgreSQL (RUSTGRID_PG_*)"]
+async fn cancelled_queries_leave_other_queries_and_pool_working() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let first: Arc<dyn rustgrid_core::Connection> =
+        Arc::from(PostgresDriver::new().connect(&config()).await.unwrap());
+    let second: Arc<dyn rustgrid_core::Connection> =
+        Arc::from(PostgresDriver::new().connect(&config()).await.unwrap());
+    let observer = PostgresDriver::new().connect(&config()).await.unwrap();
+    let target = format!("rustgrid_cancel_target_{}", std::process::id());
+    let other = format!("rustgrid_cancel_other_{}", std::process::id());
+    let task = {
+        let connection = first.clone();
+        let sql = format!("SELECT pg_sleep(60) /* {target} */");
+        tokio::spawn(async move { connection.execute_query_many(None, &sql).await })
+    };
+    let unaffected = {
+        let connection = second.clone();
+        let sql = format!("SELECT pg_sleep(60) /* {other} */");
+        tokio::spawn(async move { connection.execute_query(None, &sql).await })
+    };
+    async fn count(connection: &dyn rustgrid_core::Connection, marker: &str) -> i64 {
+        let sql = format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%{marker}%' AND query NOT LIKE '%pg_stat_activity%'"
+        );
+        connection.execute_query(None, &sql).await.unwrap().rows[0][0]
+            .as_edit_value()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while count(observer.as_ref(), &target).await != 1
+            || count(observer.as_ref(), &other).await != 1
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both queries start");
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while count(observer.as_ref(), &target).await != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("cancelled query stops");
+    assert_eq!(count(observer.as_ref(), &other).await, 1);
+    assert!(!unaffected.is_finished());
+    assert_eq!(
+        first
+            .execute_query(None, "SELECT 1")
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    unaffected.abort();
+    let _ = unaffected.await;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while count(observer.as_ref(), &other).await != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("single-result query stops");
+}
