@@ -93,3 +93,11 @@ both architectures.
   `rustgrid-server-linux-*` files that sit next to RustGrid; copies elsewhere, such as in the
   `servers` folder or installed by hand on the host, must be replaced by hand.
 - The session does not survive a drop. Transactions open at the time of the drop are not resumed.
+
+## SSH tunnel host keys
+
+SSH layers used by database tunnels use the user's `~/.ssh/known_hosts` file. The first
+connection records a previously unknown host key (trust on first use). Later connections must
+present a recorded key; a changed key is refused and reports its SHA-256 fingerprint. Remove the
+host's recorded line only after confirming that the server key change is expected. Host certificates
+are currently refused because the tunnel client does not yet validate certificate authorities.
