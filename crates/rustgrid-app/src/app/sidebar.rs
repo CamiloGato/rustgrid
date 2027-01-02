@@ -1,3 +1,4 @@
+use super::name_search::name_search_matches;
 use super::*;
 use gpui::HitboxBehavior;
 use gpui_kit::component::Sizable;
@@ -211,10 +212,11 @@ pub(super) fn tree_search_query(text: &str) -> Option<String> {
     (!query.is_empty()).then_some(query)
 }
 
-/// Whether a name contains the search query. `query` is already lower-cased by
-/// [`tree_search_query`]; the name is folded here.
+/// Whether a name matches the search query, ignoring word separators (`order item` and
+/// `orderitem` both find `order_item`). `query` is already lower-cased by
+/// [`tree_search_query`]; the matcher folds both sides.
 fn tree_search_matches(query: &str, name: &str) -> bool {
-    name.to_lowercase().contains(query)
+    name_search_matches(query, name)
 }
 
 /// Whether a table row matches the search: its bare name, its schema-qualified catalog name
@@ -3247,6 +3249,7 @@ impl TreePane {
                 this.selected = Some(click_id.clone());
                 let click_count = event.click_count();
                 let modifiers = event.modifiers();
+                let plain_modifiers = !modifiers.shift && !modifiers.platform && !modifiers.control;
                 let _ = app.update(cx, |app, cx| {
                     if app.click_opens(click_count, modifiers) {
                         app.select_object_from_tree(
@@ -3256,13 +3259,23 @@ impl TreePane {
                             Some(is_view),
                             cx,
                         );
-                        app.select_table(
-                            connection_index,
-                            database_name.clone(),
-                            table_name.clone(),
-                            is_view,
-                            cx,
-                        );
+                        if !(plain_modifiers
+                            && app.follow_ddl_selection(
+                                connection_index,
+                                database_index,
+                                &table_name,
+                                is_view,
+                                cx,
+                            ))
+                        {
+                            app.select_table(
+                                connection_index,
+                                database_name.clone(),
+                                table_name.clone(),
+                                is_view,
+                                cx,
+                            );
+                        }
                     } else if app.click_is_plain(click_count) {
                         // A plain click only selects the table (and updates the info pane);
                         // opening its data grid takes a double-click unless 单击模式 is on. It also
@@ -3294,6 +3307,15 @@ impl TreePane {
                             cx,
                         );
                         app.set_info_table(connection_index, database_index, table_name.clone());
+                        if plain_modifiers {
+                            app.follow_ddl_selection(
+                                connection_index,
+                                database_index,
+                                &table_name,
+                                is_view,
+                                cx,
+                            );
+                        }
                     }
                 });
                 cx.notify();
@@ -4293,17 +4315,20 @@ impl Render for TreePane {
                     // wins while it is focused and `TreePaste` only fires when the tree pane itself
                     // has focus — never both for the same keystroke.
                     //
-                    // One handler covers both paste targets: a DataGrip "Copy DataSource" payload
-                    // imports connections; otherwise the remembered table (structure + data) is
-                    // duplicated. Prefer DataGrip when both could apply so an OS clipboard paste
-                    // is never swallowed by an in-app table clipboard.
+                    // One handler covers all three paste targets: a DataGrip "Copy DataSource"
+                    // payload or a pasted database connection URL (JDBC/R2DBC/plain DSN) imports
+                    // connections; otherwise the remembered table (structure + data) is
+                    // duplicated. Prefer a connection payload when it could apply so an OS
+                    // clipboard paste is never swallowed by an in-app table clipboard.
                     .on_action(cx.listener(|this, _: &TreePaste, _window, cx| {
-                        // Resolving the DataGrip paste destination may read the tree's selection.
+                        // Resolving the paste destination may read the tree's selection.
                         let app = this.app.clone();
                         cx.defer(move |cx| {
                             let _ = app.update(cx, |app, cx| {
                                 if app.clipboard_has_datagrip(cx) {
                                     app.paste_datagrip_connections(cx);
+                                } else if app.clipboard_has_connection_url(cx) {
+                                    app.paste_connection_url(cx);
                                 } else {
                                     app.paste_table_clipboard_from_tree(cx);
                                 }
@@ -5070,6 +5095,25 @@ mod nav_tests {
         let query = tree_search_query("shop.users").unwrap();
         assert!(table_search_matches(&query, &plain, "shop"));
         let query = tree_search_query("archive.users").unwrap();
+        assert!(!table_search_matches(&query, &plain, "shop"));
+    }
+
+    #[test]
+    fn word_separators_in_a_search_are_interchangeable() {
+        let plain = table("order_item", rustgrid_core::ObjectKind::Table);
+        for text in ["order item", "orderitem", "order_item", "ORDER ITEM"] {
+            let query = tree_search_query(text).unwrap();
+            assert!(
+                table_search_matches(&query, &plain, "shop"),
+                "{text:?} should find order_item"
+            );
+        }
+        // Qualified paths match with spaces or without separators at all.
+        let qualified = table("dbo.order_item", rustgrid_core::ObjectKind::Table);
+        let query = tree_search_query("shop dbo order item").unwrap();
+        assert!(table_search_matches(&query, &qualified, "shop"));
+        // Word order still matters: `item order` is not `order item`.
+        let query = tree_search_query("item order").unwrap();
         assert!(!table_search_matches(&query, &plain, "shop"));
     }
 
