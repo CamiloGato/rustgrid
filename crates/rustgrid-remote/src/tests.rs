@@ -62,6 +62,7 @@ impl Connector for Loopback {
             writer: Box::new(writer),
             banner: self.banner.clone().unwrap_or(banner),
             last_error: Box::new(|| None),
+            max_frame: crate::protocol::MAX_FRAME,
         })
     }
 }

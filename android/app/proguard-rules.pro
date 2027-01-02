@@ -1,0 +1,4 @@
+-keep class com.sun.jna.** { *; }
+-keep class uniffi.rustgrid_mobile.** { *; }
+-keepclassmembers class * extends com.sun.jna.Structure { *; }
+-dontwarn java.awt.**

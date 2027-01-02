@@ -14,6 +14,7 @@ pub(crate) struct Transport {
     pub banner: String,
     /// What the process last reported on stderr. Owns the process: dropping it ends the process.
     pub last_error: Box<dyn Fn() -> Option<String> + Send>,
+    pub max_frame: usize,
 }
 
 #[async_trait]
@@ -43,6 +44,36 @@ impl Connector for SshConnector {
             writer: stream.writer,
             banner: stream.banner,
             last_error: Box::new(move || guard.last_error()),
+            max_frame: crate::protocol::MAX_FRAME,
+        })
+    }
+}
+
+pub(crate) struct BuiltinConnector {
+    pub login: rustgrid_tunnel::remote::BuiltinLogin,
+    pub verifier: std::sync::Arc<dyn rustgrid_tunnel::host_key::HostKeyVerifier>,
+    pub programs: std::sync::Arc<dyn rustgrid_tunnel::remote::ProgramSource>,
+    pub timeout: Duration,
+}
+
+#[async_trait]
+impl Connector for BuiltinConnector {
+    async fn open(&self) -> Result<Transport> {
+        let stream = rustgrid_tunnel::remote::open_builtin(
+            &self.login,
+            self.verifier.clone(),
+            self.programs.clone(),
+            env!("CARGO_PKG_VERSION"),
+            self.timeout,
+        )
+        .await?;
+        let guard = stream.guard;
+        Ok(Transport {
+            reader: stream.reader,
+            writer: stream.writer,
+            banner: stream.banner,
+            last_error: Box::new(move || guard.last_error()),
+            max_frame: 32 * 1024 * 1024,
         })
     }
 }

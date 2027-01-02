@@ -80,3 +80,21 @@ pub async fn connect(
     let connection = client::RemoteConnection::open(config, Box::new(connector)).await?;
     Ok(Box::new(connection))
 }
+
+/// Connect through the built-in SSH client, using the mobile frame limit.
+pub async fn connect_builtin(
+    config: &ConnectionConfig,
+    login: rustgrid_tunnel::remote::BuiltinLogin,
+    verifier: std::sync::Arc<dyn rustgrid_tunnel::host_key::HostKeyVerifier>,
+    programs: std::sync::Arc<dyn rustgrid_tunnel::remote::ProgramSource>,
+) -> Result<Box<dyn Connection>> {
+    let connector = link::BuiltinConnector {
+        login,
+        verifier,
+        programs,
+        timeout: Duration::from_secs(config.settings.connect_timeout.unwrap_or(30).max(1)),
+    };
+    Ok(Box::new(
+        client::RemoteConnection::open(config, Box::new(connector)).await?,
+    ))
+}

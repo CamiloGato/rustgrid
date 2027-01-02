@@ -79,6 +79,7 @@ struct Link {
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicU64,
     tasks: [AbortHandle; 2],
+    max_frame: usize,
 }
 
 impl Drop for Link {
@@ -96,6 +97,7 @@ impl Link {
             mut reader,
             mut writer,
             last_error,
+            max_frame,
             ..
         } = transport;
         let pending = Arc::new(Mutex::new(Pending::default()));
@@ -120,7 +122,7 @@ impl Link {
         let read_pending = pending.clone();
         let read = tokio::spawn(async move {
             let reason = loop {
-                match protocol::read_frame(&mut reader).await {
+                match protocol::read_frame(&mut reader, max_frame).await {
                     Ok(Some(frame)) => deliver(&read_pending, frame),
                     Ok(None) => break "the remote server ended".to_string(),
                     Err(error) => break error.to_string(),
@@ -137,6 +139,7 @@ impl Link {
             pending,
             next_id: AtomicU64::new(1),
             tasks: [write.abort_handle(), read.abort_handle()],
+            max_frame,
         })
     }
 
@@ -146,7 +149,7 @@ impl Link {
 
     fn send(&self, id: u64, kind: u8, payload: &[u8]) -> Result<()> {
         self.outgoing
-            .send(protocol::frame(id, kind, payload)?)
+            .send(protocol::frame(id, kind, payload, self.max_frame)?)
             .map_err(|_| Error::Connection("remote link lost".into()))
     }
 

@@ -11,6 +11,7 @@ authors.workspace = true
 rustgrid-core.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 russh.workspace = true
+zeroize.workspace = true
 base64.workspace = true
 hmac = "0.13"
 sha1 = "0.11"

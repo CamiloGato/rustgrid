@@ -1,5 +1,27 @@
 [workspace]
 resolver = "3"
+default-members = [
+    "crates/rustgrid-core",
+    "crates/rustgrid-backup",
+    "crates/rustgrid-export",
+    "crates/rustgrid-import",
+    "crates/rustgrid-mysql",
+    "crates/rustgrid-sqlite",
+    "crates/rustgrid-sqlserver",
+    "crates/rustgrid-postgresql",
+    "crates/rustgrid-oracle",
+    "crates/rustgrid-clickhouse",
+    "crates/rustgrid-redis",
+    "crates/rustgrid-mongodb",
+    "crates/rustgrid-tunnel",
+    "crates/rustgrid-odbc",
+    "crates/rustgrid-remote",
+    "crates/rustgrid-server",
+    "crates/rustgrid-config",
+    "crates/rustgrid-app",
+    "tools/rgbench",
+]
+
 members = [
     "crates/rustgrid-core",
     "crates/rustgrid-backup",
@@ -17,6 +39,7 @@ members = [
     "crates/rustgrid-odbc",
     "crates/rustgrid-remote",
     "crates/rustgrid-server",
+    "crates/rustgrid-mobile",
     "crates/rustgrid-config",
     "crates/rustgrid-app",
     "tools/rgbench",
@@ -60,6 +83,9 @@ rustgrid-redis = { path = "crates/rustgrid-redis" }
 rustgrid-mongodb = { path = "crates/rustgrid-mongodb" }
 rustgrid-config = { path = "crates/rustgrid-config" }
 
+uniffi = { version = "0.33", features = ["tokio"] }
+rand = "0.10"
+zeroize = "1"
 async-trait = "0.1"
 chrono = "0.4"
 # gpui-kit 0.11's calendar and time field take jiff civil types; the app bridges its own chrono

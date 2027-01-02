@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use rustgrid_core::{Error, RemoteOptions, Result};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::Command;
 use tokio::time::timeout;
 
 /// The server's first line on stdout starts with this; the rest identifies its version.
@@ -33,6 +33,36 @@ const STDERR_TAIL: usize = 4096;
 const UPLOAD_CHUNK: usize = 64 * 1024;
 /// How long an upload or the starting server may go without making progress.
 const STALL: Duration = Duration::from_secs(60);
+
+/// Supplies the server program for the host's reported platform.
+pub trait ProgramSource: Send + Sync {
+    fn program(&self, os: &str, arch: &str) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+struct DirectoryPrograms(Vec<PathBuf>);
+
+impl ProgramSource for DirectoryPrograms {
+    fn program(&self, os: &str, arch: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let arch = match arch {
+            "x86_64" | "amd64" => "x86_64",
+            "aarch64" | "arm64" => "aarch64",
+            _ => return Ok(None),
+        };
+        if os != "Linux" {
+            return Ok(None);
+        }
+        let name = format!("rustgrid-server-linux-{arch}");
+        let Some(path) = self
+            .0
+            .iter()
+            .map(|dir| dir.join(&name))
+            .find(|p| p.is_file())
+        else {
+            return Ok(None);
+        };
+        std::fs::read(path).map(Some)
+    }
+}
 
 /// Runs on the remote host as `sh -c '...'`. The user's login shell parses that line first and may
 /// be bash, csh or fish, so the script must stay on one line and contain no single quote,
@@ -82,7 +112,7 @@ pub struct RemoteStream {
 
 /// Owns the `ssh` process; dropping it ends the process and, with it, the remote server.
 pub struct RemoteGuard {
-    _child: Child,
+    _owner: Box<dyn Send>,
     stderr: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -106,7 +136,7 @@ pub async fn open(
     open_with_mode(
         "ssh".into(),
         options,
-        binary_dirs,
+        Arc::new(DirectoryPrograms(binary_dirs.to_vec())),
         version,
         connect_timeout,
         "stdio",
@@ -124,7 +154,7 @@ pub async fn open_bridge(
     open_with_mode(
         "ssh".into(),
         options,
-        binary_dirs,
+        Arc::new(DirectoryPrograms(binary_dirs.to_vec())),
         version,
         connect_timeout,
         "bridge",
@@ -135,7 +165,7 @@ pub async fn open_bridge(
 async fn open_with_mode(
     program: OsString,
     options: &RemoteOptions,
-    binary_dirs: &[PathBuf],
+    programs: Arc<dyn ProgramSource>,
     version: &str,
     connect_timeout: Duration,
     mode: &str,
@@ -158,18 +188,39 @@ async fn open_with_mode(
         return Err(Error::Connection("could not open the ssh pipes".into()));
     };
     let guard = RemoteGuard {
-        _child: child,
+        _owner: Box::new(child),
         stderr: Arc::default(),
     };
     tokio::spawn(keep_tail(stderr, guard.stderr.clone()));
 
-    let mut start = Startup {
-        reader: BufReader::new(stdout),
-        writer: stdin,
+    let start = Startup {
+        reader: BufReader::new(Box::new(stdout)),
+        writer: Box::new(stdin),
         noise: 0,
     };
+    finish_start(
+        start,
+        guard,
+        options,
+        programs,
+        version,
+        connect_timeout,
+        mode,
+    )
+    .await
+}
+
+async fn finish_start(
+    mut start: Startup,
+    guard: RemoteGuard,
+    options: &RemoteOptions,
+    programs: Arc<dyn ProgramSource>,
+    version: &str,
+    connect_timeout: Duration,
+    mode: &str,
+) -> Result<RemoteStream> {
     match start
-        .run(options, binary_dirs, version, connect_timeout, mode)
+        .run(options, programs, version, connect_timeout, mode)
         .await
     {
         Ok(banner) => Ok(RemoteStream {
@@ -187,6 +238,172 @@ async fn open_with_mode(
             ))
         }
     }
+}
+
+/// Credentials for the built-in SSH client. The key is an unencrypted OpenSSH private key.
+#[derive(Clone)]
+pub struct BuiltinLogin {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub private_key: String,
+}
+
+impl Drop for BuiltinLogin {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key.zeroize();
+    }
+}
+
+async fn builtin_handshake(
+    host: &str,
+    port: u16,
+    verifier: Arc<dyn crate::host_key::HostKeyVerifier>,
+    limit: Duration,
+) -> Result<russh::client::Handle<crate::Client>> {
+    if host.is_empty() || !is_plain(host) {
+        return Err(Error::Connection("invalid SSH host or username".into()));
+    }
+    let recorded = verifier.recorded_algorithms(host, port);
+    let mut config = crate::ssh_client_config(false, &recorded);
+    {
+        let settings = Arc::get_mut(&mut config)
+            .ok_or_else(|| Error::Connection("SSH configuration is shared".into()))?;
+        settings.inactivity_timeout = None;
+        settings.keepalive_interval = Some(Duration::from_secs(15));
+        settings.keepalive_max = 3;
+    }
+    let refusal = Arc::new(Mutex::new(None));
+    let handler = crate::Client {
+        verifier,
+        host: host.into(),
+        port,
+        refusal: refusal.clone(),
+    };
+    timeout(limit, russh::client::connect(config, (host, port), handler))
+        .await
+        .map_err(|_| Error::Connection("SSH handshake timed out".into()))?
+        .map_err(|error| {
+            let refused = refusal.lock().ok().and_then(|mut slot| slot.take());
+            Error::Connection(refused.map_or_else(
+                || format!("SSH handshake failed: {error}"),
+                |r| crate::host_key_error(host, port, r),
+            ))
+        })
+}
+
+/// Verify the host key without authenticating or starting a remote command.
+pub async fn check_builtin_host(
+    host: &str,
+    port: u16,
+    verifier: Arc<dyn crate::host_key::HostKeyVerifier>,
+    limit: Duration,
+) -> Result<()> {
+    drop(builtin_handshake(host, port, verifier, limit).await?);
+    Ok(())
+}
+
+struct BuiltinOwner {
+    _session: russh::client::Handle<crate::Client>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+impl Drop for BuiltinOwner {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+/// Start the server with an in-memory key and the built-in SSH client.
+pub async fn open_builtin(
+    login: &BuiltinLogin,
+    verifier: Arc<dyn crate::host_key::HostKeyVerifier>,
+    programs: Arc<dyn ProgramSource>,
+    version: &str,
+    limit: Duration,
+) -> Result<RemoteStream> {
+    if login.username.is_empty() || !is_plain(&login.username) {
+        return Err(Error::Connection("invalid SSH host or username".into()));
+    }
+    let (session, channel) = timeout(limit, async {
+        let mut session = builtin_handshake(&login.host, login.port, verifier, limit).await?;
+        let key = russh::keys::decode_secret_key(&login.private_key, None)
+            .map_err(|e| Error::Authentication(format!("invalid SSH key: {e}")))?;
+        let hash = session
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|e| Error::Connection(e.to_string()))?
+            .flatten();
+        let auth = session
+            .authenticate_publickey(
+                login.username.clone(),
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+            )
+            .await
+            .map_err(|e| Error::Authentication(format!("SSH authentication failed: {e}")))?;
+        if !auth.success() {
+            return Err(Error::Authentication(
+                "SSH authentication was rejected".into(),
+            ));
+        }
+        let channel = session
+            .channel_open_session()
+            .await
+            .map_err(|e| Error::Connection(e.to_string()))?;
+        channel
+            .exec(true, format!("sh -c '{SCRIPT}'"))
+            .await
+            .map_err(|e| Error::Connection(e.to_string()))?;
+        Ok((session, channel))
+    })
+    .await
+    .map_err(|_| Error::Connection("SSH connection timed out".into()))??;
+    let (mut read, write) = channel.split();
+    let writer = write.make_writer();
+    let (reader, mut output) = tokio::io::duplex(64 * 1024);
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let tail = stderr.clone();
+    let reader_task = tokio::spawn(async move {
+        while let Some(message) = read.wait().await {
+            match message {
+                russh::ChannelMsg::Data { data } => {
+                    if output.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+                    tail.extend_from_slice(&data);
+                    let excess = tail.len().saturating_sub(STDERR_TAIL);
+                    tail.drain(..excess);
+                }
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    });
+    let guard = RemoteGuard {
+        _owner: Box::new(BuiltinOwner {
+            _session: session,
+            reader_task,
+        }),
+        stderr,
+    };
+    let start = Startup {
+        reader: BufReader::new(Box::new(reader)),
+        writer: Box::new(writer),
+        noise: 0,
+    };
+    finish_start(
+        start,
+        guard,
+        &RemoteOptions::default(),
+        programs,
+        version,
+        limit,
+        "stdio",
+    )
+    .await
 }
 
 fn is_plain(value: &str) -> bool {
@@ -289,7 +506,7 @@ async fn asks_about_new_hosts(program: &OsString, target: &[OsString], host: &st
     })
 }
 
-async fn keep_tail(mut stderr: ChildStderr, tail: Arc<Mutex<Vec<u8>>>) {
+async fn keep_tail(mut stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Vec<u8>>>) {
     let mut buffer = [0; 1024];
     while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
         let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
@@ -312,8 +529,8 @@ impl From<IoError> for Failure {
 
 /// The dialogue with [`SCRIPT`].
 struct Startup {
-    reader: BufReader<ChildStdout>,
-    writer: ChildStdin,
+    reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
     noise: usize,
 }
 
@@ -321,7 +538,7 @@ impl Startup {
     async fn run(
         &mut self,
         options: &RemoteOptions,
-        binary_dirs: &[PathBuf],
+        programs: Arc<dyn ProgramSource>,
         version: &str,
         connect_timeout: Duration,
         mode: &str,
@@ -337,7 +554,12 @@ impl Startup {
             return self.banner().await;
         }
 
-        let binary = local_binary(&os, &arch, binary_dirs).await?;
+        let source = programs.clone();
+        let source_os = os.clone();
+        let source_arch = arch.clone();
+        let binary = tokio::task::spawn_blocking(move || source.program(&source_os, &source_arch))
+            .await
+            .map_err(|error| IoError::other(error.to_string()))??;
         let file = match &binary {
             Some(bytes) => {
                 // Names the build, so a rebuilt server of the same version is installed again.
@@ -411,25 +633,6 @@ impl Startup {
     }
 }
 
-/// The server program this installation carries for a platform.
-async fn local_binary(os: &str, arch: &str, dirs: &[PathBuf]) -> std::io::Result<Option<Vec<u8>>> {
-    let arch = match arch {
-        "x86_64" | "amd64" => "x86_64",
-        "aarch64" | "arm64" => "aarch64",
-        _ => return Ok(None),
-    };
-    if os != "Linux" {
-        return Ok(None);
-    }
-    let name = format!("rustgrid-server-linux-{arch}");
-    let Some(path) = dirs.iter().map(|dir| dir.join(&name)).find(|p| p.is_file()) else {
-        return Ok(None);
-    };
-    tokio::task::spawn_blocking(move || std::fs::read(path))
-        .await?
-        .map(Some)
-}
-
 /// `ssh` asks for passwords by running the program in `SSH_ASKPASS`, which [`open`] sets to this
 /// executable. Returns whether this process is such a helper; it has then answered and must exit.
 ///
@@ -489,8 +692,15 @@ mod tests {
                 ..Default::default()
             };
             // The program does not exist, so any other error would mean the check was passed.
-            let result =
-                open_with_mode("/nonexistent".into(), &options, &[], "1", STALL, "stdio").await;
+            let result = open_with_mode(
+                "/nonexistent".into(),
+                &options,
+                Arc::new(DirectoryPrograms(vec![])),
+                "1",
+                STALL,
+                "stdio",
+            )
+            .await;
             let error = result.err().unwrap().to_string();
             assert_eq!(error, "invalid SSH host or username");
         }
@@ -512,6 +722,216 @@ mod tests {
         assert_eq!(batch_modes(&options).await, ["-oBatchMode=yes"]);
         options.secret = "s3cret".into();
         assert_eq!(batch_modes(&options).await, ["-oBatchMode=no"]);
+    }
+
+    #[cfg(unix)]
+    mod builtin {
+        use super::*;
+        use russh::keys::{Algorithm, PrivateKey, PublicKey};
+        use russh::server::{Auth, Msg, Session};
+        use tokio::net::TcpListener;
+
+        struct Host {
+            key: PublicKey,
+            home: PathBuf,
+            channel: Option<russh::Channel<Msg>>,
+        }
+
+        impl russh::server::Handler for Host {
+            type Error = russh::Error;
+
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                key: &PublicKey,
+            ) -> std::result::Result<Auth, Self::Error> {
+                Ok(if key == &self.key {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                })
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _: &mut Session,
+            ) -> std::result::Result<(), Self::Error> {
+                self.channel = Some(channel);
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                id: russh::ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> std::result::Result<(), Self::Error> {
+                let Some(channel) = self.channel.take() else {
+                    return Ok(());
+                };
+                let command = String::from_utf8_lossy(data).into_owned();
+                let mut process = Command::new("sh")
+                    .args(["-c", &command])
+                    .env("HOME", &self.home)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(russh::Error::IO)?;
+                let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) = (
+                    process.stdin.take(),
+                    process.stdout.take(),
+                    process.stderr.take(),
+                ) else {
+                    return Ok(());
+                };
+                session.channel_success(id)?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let mut process = process;
+                    let (mut input, mut output) = tokio::io::split(channel.into_stream());
+                    let errors = tokio::spawn(async move {
+                        let mut buf = [0; 1024];
+                        while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+                            if handle
+                                .extended_data(id, 1, buf[..n].to_vec())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut input, &mut stdin) => {},
+                        _ = tokio::io::copy(&mut stdout, &mut output) => {},
+                    }
+                    drop(stdin);
+                    let _ = process.kill().await;
+                    let _ = errors.await;
+                });
+                Ok(())
+            }
+        }
+
+        struct Source(Option<Vec<u8>>);
+        impl ProgramSource for Source {
+            fn program(&self, _: &str, _: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        #[tokio::test]
+        async fn builtin_exec_installs_reuses_and_rejects_bad_client_key() {
+            let dir = std::env::temp_dir().join(format!("rustgrid-builtin-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+            let client = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = Arc::new(russh::server::Config {
+                keys: vec![host],
+                auth_rejection_time: Duration::ZERO,
+                ..Default::default()
+            });
+            let home = dir.clone();
+            let public = client.public_key().clone();
+            let server = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let config = config.clone();
+                    let host = Host {
+                        key: public.clone(),
+                        home: home.clone(),
+                        channel: None,
+                    };
+                    tokio::spawn(async move {
+                        if let Ok(session) = russh::server::run_stream(config, socket, host).await {
+                            let _ = session.await;
+                        }
+                    });
+                }
+            });
+            let login = BuiltinLogin {
+                host: "127.0.0.1".into(),
+                port,
+                username: "test".into(),
+                private_key: client
+                    .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                    .unwrap()
+                    .to_string(),
+            };
+            let verifier = Arc::new(crate::host_key::KnownHosts::new(
+                dir.join("known_hosts"),
+                true,
+            ));
+            let programs = Arc::new(Source(Some(
+                b"#!/bin/sh\necho RUSTGRID_RPC test\nexec cat\n".to_vec(),
+            )));
+            for _ in 0..2 {
+                let mut stream = open_builtin(
+                    &login,
+                    verifier.clone(),
+                    programs.clone(),
+                    "test",
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stream.banner, "test");
+                stream.writer.write_all(b"ping").await.unwrap();
+                stream.writer.flush().await.unwrap();
+                let mut response = [0; 4];
+                stream.reader.read_exact(&mut response).await.unwrap();
+                assert_eq!(&response, b"ping");
+            }
+            assert_eq!(
+                std::fs::read_dir(dir.join(".rustgrid_server"))
+                    .unwrap()
+                    .count(),
+                1
+            );
+            assert!(matches!(
+                open_builtin(
+                    &login,
+                    verifier.clone(),
+                    Arc::new(Source(None)),
+                    "missing",
+                    Duration::from_secs(10)
+                )
+                .await,
+                Err(Error::RemoteServerMissing { .. })
+            ));
+            let failing = Arc::new(Source(Some(
+                b"#!/bin/sh\necho startup-failure >&2\nexit 1\n".to_vec(),
+            )));
+            let error = open_builtin(
+                &login,
+                verifier.clone(),
+                failing,
+                "failure",
+                Duration::from_secs(10),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains("startup-failure"), "{error}");
+            let mut wrong = login.clone();
+            wrong.private_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+                .unwrap()
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .to_string();
+            assert!(matches!(
+                open_builtin(&wrong, verifier, programs, "test", Duration::from_secs(10)).await,
+                Err(Error::Authentication(_))
+            ));
+            server.abort();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// The real script, run by a stand-in for `ssh` that executes the remote command locally.
@@ -567,7 +987,15 @@ mod tests {
                     ..Default::default()
                 };
                 let dirs = [self.0.join("local")];
-                open_with_mode(self.0.join("ssh").into(), &options, &dirs, "9", STALL, mode).await
+                open_with_mode(
+                    self.0.join("ssh").into(),
+                    &options,
+                    Arc::new(DirectoryPrograms(dirs.to_vec())),
+                    "9",
+                    STALL,
+                    mode,
+                )
+                .await
             }
 
             fn installed(&self) -> Vec<PathBuf> {

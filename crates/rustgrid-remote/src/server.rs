@@ -78,7 +78,7 @@ where
 
     let result = loop {
         let frame = tokio::select! {
-            frame = protocol::read_frame(&mut reader) => frame,
+            frame = protocol::read_frame(&mut reader, protocol::MAX_FRAME) => frame,
             written = &mut writing => break written.unwrap_or_else(|error| Err(io::Error::other(error))),
         };
         match frame {
@@ -146,10 +146,10 @@ impl State {
             self.call(id, &frame.payload, &window).await
         };
         let reply = result
-            .and_then(|payload| protocol::frame(id, protocol::OK, &payload))
+            .and_then(|payload| protocol::frame(id, protocol::OK, &payload, protocol::MAX_FRAME))
             .or_else(|error| {
                 let payload = encode(&WireError::from(error))?;
-                protocol::frame(id, protocol::FAILED, &payload)
+                protocol::frame(id, protocol::FAILED, &payload, protocol::MAX_FRAME)
             });
         match reply {
             Ok(bytes) => drop(self.outgoing.send(bytes).await),
@@ -262,7 +262,7 @@ impl State {
         let mut batch: Vec<String> = Vec::new();
         let mut bytes = 0;
         let send = |batch: &[String]| -> Result<()> {
-            let frame = protocol::frame(id, protocol::ROWS, &encode(batch)?)?;
+            let frame = protocol::frame(id, protocol::ROWS, &encode(batch)?, protocol::MAX_FRAME)?;
             // The driver calls back synchronously, so the wait has to block this worker.
             block_in_place(|| {
                 runtime.block_on(async {

@@ -1,0 +1,39 @@
+[package]
+name = "rustgrid-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rustgrid_mobile"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+rustgrid-core.workspace = true
+rustgrid-remote.workspace = true
+rustgrid-tunnel.workspace = true
+russh.workspace = true
+rand.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+rustgrid-mysql.workspace = true
+rustgrid-sqlite.workspace = true
+rustgrid-sqlserver.workspace = true
+rustgrid-postgresql.workspace = true
+rustgrid-oracle.workspace = true
+rustgrid-clickhouse.workspace = true
+rustgrid-redis.workspace = true
+rustgrid-mongodb.workspace = true

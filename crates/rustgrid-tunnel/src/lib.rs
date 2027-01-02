@@ -619,6 +619,17 @@ mod tests {
         }
     }
 
+    /// Listen again on a port whose previous listener is just being dropped.
+    async fn rebind(port: u16) -> TcpListener {
+        for _ in 0..100 {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                return listener;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("port {port} is still in use");
+    }
+
     fn layer(port: u16) -> TunnelLayer {
         TunnelLayer {
             kind: TunnelKind::Ssh,
@@ -671,7 +682,7 @@ mod tests {
         let _ = server.await;
 
         // A server that adds a more preferred algorithm is still recognised by the recorded one.
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = rebind(port).await;
         let keys = vec![random_key(Algorithm::Ed25519), first];
         let server = tokio::spawn(serve(listener, keys, None));
         echo(layer(port), &known_hosts).await.unwrap();
@@ -679,7 +690,7 @@ mod tests {
         let _ = server.await;
 
         for algorithm in [ecdsa, Algorithm::Ed25519] {
-            let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let listener = rebind(port).await;
             let server = tokio::spawn(serve(listener, vec![random_key(algorithm)], None));
             let error = echo(layer(port), &known_hosts).await.unwrap_err();
             assert!(error.contains("SSH host key changed"), "{error}");

@@ -44,12 +44,12 @@ pub(crate) struct Frame {
 
 /// Build one encoded frame. Oversized payloads are refused here, on the sending side, so the peer
 /// never sees a truncated length.
-pub(crate) fn frame(id: u64, kind: u8, payload: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn frame(id: u64, kind: u8, payload: &[u8], max_frame: usize) -> Result<Vec<u8>, Error> {
     let length = HEADER + payload.len();
-    if length > MAX_FRAME {
+    if length > max_frame {
         return Err(Error::Connection(format!(
-            "remote message of {} bytes exceeds the {MAX_FRAME} byte limit",
-            payload.len()
+            "remote message of {} bytes exceeds the {max_frame} byte limit",
+            length
         )));
     }
     let mut bytes = Vec::with_capacity(4 + length);
@@ -61,17 +61,26 @@ pub(crate) fn frame(id: u64, kind: u8, payload: &[u8]) -> Result<Vec<u8>, Error>
 }
 
 /// Read one frame, or `None` at a clean end of stream.
-pub(crate) async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Frame>> {
+pub(crate) async fn read_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_frame: usize,
+) -> io::Result<Option<Frame>> {
     let mut length = [0; 4];
     if reader.read(&mut length[..1]).await? == 0 {
         return Ok(None);
     }
     reader.read_exact(&mut length[1..]).await?;
     let length = u32::from_le_bytes(length) as usize;
-    if !(HEADER..=MAX_FRAME).contains(&length) {
+    if length < HEADER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid remote message length {length}"),
+            format!("remote message of {length} bytes is shorter than its {HEADER} byte header"),
+        ));
+    }
+    if length > max_frame {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("remote message of {length} bytes exceeds the {max_frame} byte limit"),
         ));
     }
     let id = reader.read_u64_le().await?;
@@ -210,21 +219,46 @@ mod tests {
 
     #[tokio::test]
     async fn frames_round_trip_and_reject_bad_lengths() {
-        let bytes = frame(7, CALL, b"payload").unwrap();
-        let read = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+        let bytes = frame(7, CALL, b"payload", MAX_FRAME).unwrap();
+        let read = read_frame(&mut bytes.as_slice(), MAX_FRAME)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (read.id, read.kind, read.payload.as_slice()),
             (7, CALL, &b"payload"[..])
         );
-        assert!(read_frame(&mut &b""[..]).await.unwrap().is_none());
-        assert!(read_frame(&mut &bytes[..bytes.len() - 1]).await.is_err());
-        let huge = (MAX_FRAME as u32 + 1).to_le_bytes();
-        assert!(read_frame(&mut huge.as_slice()).await.is_err());
         assert!(
-            read_frame(&mut 3u32.to_le_bytes().as_slice())
+            read_frame(&mut &b""[..], MAX_FRAME)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_frame(&mut &bytes[..bytes.len() - 1], MAX_FRAME)
                 .await
                 .is_err()
         );
+        let huge = (MAX_FRAME as u32 + 1).to_le_bytes();
+        assert!(read_frame(&mut huge.as_slice(), MAX_FRAME).await.is_err());
+        assert!(
+            read_frame(&mut 3u32.to_le_bytes().as_slice(), MAX_FRAME)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn incoming_limit_and_short_header_report_distinct_errors() {
+        let oversized = 33u32.to_le_bytes();
+        let error = read_frame(&mut oversized.as_slice(), 32)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("32 byte limit"));
+        let short = 3u32.to_le_bytes();
+        let error = read_frame(&mut short.as_slice(), 32).await.err().unwrap();
+        assert!(error.to_string().contains("shorter"));
     }
 
     #[test]
