@@ -102,7 +102,7 @@ fun WorkspaceScreen(vm: AppViewModel, onCell: (String) -> Unit, modifier: Modifi
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             OutlinedTextField(s.sql, { s.sql = it }, label = { Text(stringResource(R.string.sql)) }, modifier = Modifier.fillMaxWidth().heightIn(min = 88.dp, max = 180.dp),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false))
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = vm::runQuery, enabled = !s.running) { Text(stringResource(R.string.run)) }
                 OutlinedButton(onClick = vm::cancelQuery, enabled = s.running) { Text(stringResource(R.string.cancel)) }

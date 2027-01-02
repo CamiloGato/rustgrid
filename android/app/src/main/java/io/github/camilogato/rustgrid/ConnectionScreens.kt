@@ -89,7 +89,8 @@ fun RustGridScreens(vm: AppViewModel) {
         confirmButton = { TextButton(onClick = { disconnectPrompt = false; vm.disconnect() }) { Text(stringResource(R.string.disconnect)) } },
         dismissButton = { TextButton(onClick = { disconnectPrompt = false }) { Text(stringResource(R.string.cancel)) } })
     if (s.passwordPrompt) AlertDialog(onDismissRequest = { s.passwordPrompt = false }, title = { Text(stringResource(R.string.password_required)) },
-        text = { OutlinedTextField(s.password, { s.password = it }, label = { Text(stringResource(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true) },
+        text = { OutlinedTextField(s.password, { s.password = it }, label = { Text(stringResource(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)) },
         confirmButton = { TextButton(onClick = vm::submitPassword) { Text(stringResource(R.string.connect)) } },
         dismissButton = { TextButton(onClick = { s.passwordPrompt = false }) { Text(stringResource(R.string.cancel)) } })
     if (s.keyDialog) AlertDialog(onDismissRequest = { if (!s.changedKey) s.keyDialog = false }, title = { Text(stringResource(if (s.changedKey) R.string.host_changed else R.string.host_unknown)) },
@@ -185,7 +186,7 @@ fun RustGridScreens(vm: AppViewModel) {
 
 @Composable private fun EntryField(label: String, value: String, numeric: Boolean = false, update: (String) -> Unit) {
     OutlinedTextField(value, update, label = { Text(label) }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text))
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text))
 }
 
 private fun ULong.toMegabytes() = String.format(Locale.ROOT, "%.1f", toDouble() / 1_000_000.0)
