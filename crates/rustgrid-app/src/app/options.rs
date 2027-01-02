@@ -4,8 +4,8 @@
 //! directory where connections, queries, backups and the session are stored), the 外观 page (theme,
 //! interface fonts and the panel Ctrl + wheel zoom), the 编辑器 page (a live preview, font family,
 //! font size, the Ctrl + wheel zoom and the line-number / word-wrap toggles), the 表格 page (grid
-//! display, save behaviour and table-designer options), the SQL 执行 page (statement limit and
-//! stop-on-error), the 快捷键 page (every keyboard command) and 关于. Every page has its own
+//! display, save behaviour and table-designer options), the SQL 执行 page (statement limit,
+//! stop-on-error and query row limit), the 快捷键 page (every keyboard command) and 关于. Every page has its own
 //! 恢复默认 button; the footer's 全部恢复默认 resets every page. Every edit is staged and only
 //! applied on 确定, so 取消 discards them — and 确定 pushes the 编辑器 settings into the editors
 //! that are already open instead of leaving them for the next tab. Like the Export/Import/User
@@ -52,7 +52,9 @@ fn font_family_options(
 
 /// The font sizes offered by the editor size dropdown, in px. Also the ladder the query editor's
 /// Ctrl + wheel zoom steps along (see `AppView::zoom_editor_font`).
-pub(super) const EDITOR_FONT_SIZES: &[u32] = &[10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24];
+pub(super) const EDITOR_FONT_SIZES: &[f32] = &[
+    10.0, 11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0,
+];
 
 /// The SQL sample shown in the editor page's live preview.
 const EDITOR_PREVIEW_SQL: &str = "SELECT u.id, u.name\nFROM users u\nORDER BY u.id LIMIT 5;";
@@ -137,7 +139,7 @@ fn font_from_value(value: &str) -> String {
 fn editor_size_options() -> Vec<ComboOption> {
     EDITOR_FONT_SIZES
         .iter()
-        .map(|size| ComboOption::new(size.to_string(), format!("{size}px")))
+        .map(|size| ComboOption::new(panel_size_value(*size), format!("{size}px")))
         .collect()
 }
 
@@ -429,6 +431,7 @@ impl AppView {
         self.options_data_dir_moving = false;
         self.options_data_dir_close = false;
         self.set_options_max_statements(self.max_statements_per_run.to_string(), cx);
+        self.set_options_query_row_limit(self.query_row_limit.to_string(), cx);
         self.recording_shortcut = None;
         self.ensure_shortcut_search(cx);
         self.ensure_language_combo(cx);
@@ -606,7 +609,7 @@ impl AppView {
         }
         if self.editor_size_combo.is_none() {
             let weak = cx.weak_entity();
-            let selected = self.options_editor_font_size.to_string();
+            let selected = panel_size_value(self.options_editor_font_size);
             let combo = cx.new(|cx| {
                 ComboBox::new(theme, editor_size_options(), selected, 120.0, cx)
                     .field_width(88.0)
@@ -715,7 +718,7 @@ impl AppView {
             });
         }
         if let Some(combo) = self.editor_size_combo.clone() {
-            let selected = self.options_editor_font_size.to_string();
+            let selected = panel_size_value(self.options_editor_font_size);
             combo.update(cx, |combo, cx| {
                 combo.set_options(editor_size_options(), cx);
                 combo.set_selected(selected, cx);
@@ -1131,6 +1134,9 @@ impl AppView {
         // An empty or invalid entry keeps the current limit.
         if let Ok(limit) = self.options_max_statements.trim().parse::<u32>() {
             self.max_statements_per_run = limit;
+        }
+        if let Ok(limit) = self.options_query_row_limit.trim().parse::<u32>() {
+            self.query_row_limit = limit;
         }
         self.recording_shortcut = None;
         // Re-bind every command: the previously bound keystrokes are shadowed by a `NoAction`
@@ -2324,7 +2330,7 @@ impl AppView {
             )
     }
 
-    /// The SQL 执行 page: the statement limit and stop-on-error behaviour.
+    /// The SQL 执行 page: the statement limit and stop-on-error behaviour, and the query row limit.
     fn options_execution_body(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = self.theme;
         let max_statements_row = setting_row(
@@ -2346,6 +2352,32 @@ impl AppView {
         // Pointed out (from the query's statement-limit notice): an accent frame.
         .when(
             self.options_highlight == Some(OPTIONS_MAX_STATEMENTS),
+            |row| {
+                row.rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(theme.primary))
+                    .bg(rgba(theme.primary << 8 | 0x1f))
+            },
+        );
+        let query_row_limit_row = setting_row(
+            OPTIONS_QUERY_ROW_LIMIT,
+            theme,
+            t!("options.general.query_row_limit").to_string(),
+            Some(t!("options.general.query_row_limit_hint").to_string()),
+            div()
+                .w(px(80.0))
+                .flex_none()
+                .children(self.options_query_row_limit_input.clone())
+                .into_any_element(),
+            true,
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            self.copy_label_menu(t!("options.general.query_row_limit").to_string(), cx),
+        )
+        // Pointed out (from the query's row-limit notice): an accent frame.
+        .when(
+            self.options_highlight == Some(OPTIONS_QUERY_ROW_LIMIT),
             |row| {
                 row.rounded(px(6.0))
                     .border_1()
@@ -2382,6 +2414,11 @@ impl AppView {
                     })),
                 ),
             )
+            .child(section_label(
+                theme,
+                t!("options.execution.query").to_string(),
+            ))
+            .child(settings_card(theme).child(query_row_limit_row))
     }
 
     /// Stage the statement limit and show it in its field (built on first use).
@@ -2408,13 +2445,37 @@ impl AppView {
         self.options_max_statements_input = Some(input);
     }
 
+    /// Stage the query row limit and show it in its field (built on first use).
+    fn set_options_query_row_limit(&mut self, value: String, cx: &mut Context<'_, Self>) {
+        self.options_query_row_limit = value.clone();
+        if let Some(input) = self.options_query_row_limit_input.clone() {
+            input.update(cx, |input, cx| input.set_text(value, cx));
+            return;
+        }
+        let theme = self.theme;
+        let weak = cx.weak_entity();
+        let input = cx.new(move |cx| {
+            TextInput::new(theme, value, TextInputOptions::default(), cx).on_change(Rc::new(
+                move |text, _window, cx| {
+                    // Keep only the digits, so the field always holds a valid count.
+                    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                    let _ = weak.update(cx, |app, cx| {
+                        app.options_query_row_limit = digits;
+                        cx.notify();
+                    });
+                },
+            ))
+        });
+        self.options_query_row_limit_input = Some(input);
+    }
+
     /// The 编辑器 page: a live preview plus the editor settings.
     fn options_editor_body(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = self.theme;
         let preview_meta = format!(
             "{} · {}px",
             resolve_editor_font(&self.options_editor_font_family),
-            self.options_editor_font_size
+            panel_size_value(self.options_editor_font_size)
         );
         div()
             .flex()
@@ -2561,7 +2622,7 @@ impl AppView {
                 },
             ));
         }
-        let size = self.options_editor_font_size.clamp(8, 48) as f32;
+        let size = self.options_editor_font_size.clamp(8.0, 48.0);
         div()
             .id("options-editor-preview")
             .w_full()
@@ -2613,6 +2674,11 @@ impl AppView {
                 .trim()
                 .parse::<u32>()
                 .is_ok_and(|limit| limit != self.max_statements_per_run)
+            || self
+                .options_query_row_limit
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|limit| limit != self.query_row_limit)
     }
 
     /// Switch between grouping objects by schema and one flat list of qualified names. Persists at
@@ -2673,6 +2739,7 @@ impl AppView {
                     rustgrid_config::DEFAULT_MAX_STATEMENTS.to_string(),
                     cx,
                 );
+                self.set_options_query_row_limit("0".to_string(), cx);
             }
             OptionsSection::Shortcuts => {
                 self.options_shortcuts.clear();
@@ -2806,6 +2873,9 @@ fn is_function_key(key: &str) -> bool {
 
 /// The element id of the statement-limit setting, so other views can point it out.
 pub(super) const OPTIONS_MAX_STATEMENTS: &str = "options-max-statements";
+
+/// The element id of the query row-limit setting, so other views can point it out.
+pub(super) const OPTIONS_QUERY_ROW_LIMIT: &str = "options-query-row-limit";
 
 /// A section's name in the Options navigation.
 fn options_section_label(section: OptionsSection) -> String {

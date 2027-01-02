@@ -149,6 +149,12 @@ gpui::actions!(
     ]
 );
 
+// Command-line prompt actions: Tab completes (opening context candidates when the menu is
+// closed, accepting the highlighted one when open) and Shift+Tab cycles backwards. Bound in
+// `CliInput > Input` so they win over the kit's Input `Tab -> IndentInline` and Root focus
+// traversal bindings, while the prompt owns focus.
+gpui::actions!(cli, [CliTabCompletion, CliPrevCompletion]);
+
 // Workspace-wide commands, handled on the main window's root (`WORKSPACE_CONTEXT`), so they work
 // from any pane.
 gpui::actions!(
@@ -362,6 +368,8 @@ const QUERY_EDITOR_CONTEXT: &str = "QueryEditor";
 /// The editor's own `Input` context as seen from the query editor, for key bindings that must tie
 /// with the kit's text-input bindings and outrank them (later bindings win at equal depth).
 const QUERY_EDITOR_INPUT_CONTEXT: &str = "QueryEditor > Input";
+const CLI_CONTEXT: &str = "CliInput";
+const CLI_INPUT_CONTEXT: &str = "CliInput > Input";
 
 /// The stable settings key for the Queries tab's remembered list layout.
 pub(super) const VIEW_PAGE_QUERIES: &str = "queries";
@@ -482,6 +490,13 @@ struct SaveQueryDialog {
     /// The schema to file the query under, when the query's run target has one selected.
     schema: Option<String>,
     overwrite_confirmed: bool,
+    error: Option<String>,
+}
+
+struct OpenQueryDialog {
+    connection: String,
+    database: String,
+    query: String,
     error: Option<String>,
 }
 
@@ -1606,6 +1621,7 @@ enum TestStatus {
 
 #[derive(Clone, PartialEq, Eq)]
 enum ContextTarget {
+    RecentSqlFiles,
     Connection(usize),
     /// A connection group in the tree (新建连接 / 删除分组 / 重命名 / 刷新).
     Group {
@@ -2543,6 +2559,7 @@ enum DialogKind {
     Workspace,
     WorkspaceManager,
     WorkspaceDelete,
+    OpenQuery,
     Error,
     Confirm,
     /// "Discard unsaved changes?" confirmation guarding a close/navigate action.
@@ -2889,6 +2906,7 @@ pub struct AppView {
     backup_search_input: Entity<TextInput>,
     /// The open "save query" dialog, if any.
     save_query_dialog: Option<SaveQueryDialog>,
+    open_query_dialog: Option<OpenQueryDialog>,
     query_name_input: Option<Entity<TextInput>>,
     /// The open "export connections" window, if any.
     export_connections_dialog: Option<ConnectionExportDialog>,
@@ -2926,6 +2944,9 @@ pub struct AppView {
     save_connection_combo: Option<Entity<ComboBox>>,
     save_database_combo: Option<Entity<ComboBox>>,
     save_schema_combo: Option<Entity<ComboBox>>,
+    open_connection_combo: Option<Entity<ComboBox>>,
+    open_database_combo: Option<Entity<ComboBox>>,
+    open_query_combo: Option<Entity<ComboBox>>,
     /// The last database names seen per connection profile id, so the save dialog can offer
     /// databases without opening the connection.
     database_cache: BTreeMap<String, Vec<String>>,
@@ -2941,6 +2962,8 @@ pub struct AppView {
     /// it for the run/save/format paths.
     query_editors: Vec<Option<Entity<ui::SqlEditor>>>,
     query_diagnostic_tasks: Vec<Option<gpui::Task<()>>>,
+    /// One command-line prompt input per CLI query tab, keyed by the tab's id.
+    cli_inputs: std::collections::HashMap<u64, Entity<TextInput>>,
     /// Read-only SQL preview editors (routine/view ?? tabs), keyed by tab fingerprint.
     preview_editors: std::collections::HashMap<String, Entity<ui::SqlEditor>>,
     /// The diff highlights last applied to each read-only preview (the transfer window's DDL
@@ -3145,6 +3168,8 @@ pub struct AppView {
     max_statements_per_run: u32,
     /// Stop a script at its first failing statement (Options → General).
     stop_on_error: bool,
+    /// The most rows one query result set may return, 0 for no limit (Options → SQL 执行).
+    query_row_limit: u32,
     /// Each query tab's 信息 text, in a read-only editor (select, Shift+arrows, Ctrl+C), by tab id.
     query_info_editors: std::collections::HashMap<u64, Entity<ui::SqlEditor>>,
     /// A group query's current connection/statement error, in a read-only editor (select and
@@ -3227,7 +3252,7 @@ pub struct AppView {
     theme_combo: Option<Entity<ComboBox>>,
     /// The SQL editor font family; empty means the built-in default.
     editor_font_family: String,
-    editor_font_size: u32,
+    editor_font_size: f32,
     /// The navigation panel's font family; empty means the system default.
     nav_font_family: String,
     /// The navigation panel's font size in px.
@@ -3250,7 +3275,7 @@ pub struct AppView {
     options_section: OptionsSection,
     /// Staged editor settings, applied on OK so Cancel discards them.
     options_editor_font_family: String,
-    options_editor_font_size: u32,
+    options_editor_font_size: f32,
     /// The staged 常规 page navigation-panel font family and size, applied on OK.
     options_nav_font_family: String,
     options_nav_font_size: f32,
@@ -3300,6 +3325,9 @@ pub struct AppView {
     options_max_statements: String,
     options_max_statements_input: Option<Entity<TextInput>>,
     options_stop_on_error: bool,
+    /// The staged SQL 执行 page query row limit (as typed), applied on OK.
+    options_query_row_limit: String,
+    options_query_row_limit_input: Option<Entity<TextInput>>,
     /// The Options window's right-click menu on a setting: where, and the setting's label.
     options_copy_menu: Option<(Point<Pixels>, String)>,
     /// The setting the Options window points out (e.g. from the query's statement-limit notice).
@@ -3416,6 +3444,7 @@ pub struct AppView {
     queries_dir: Option<std::path::PathBuf>,
     /// The configured query folder could not be read at the last scan.
     queries_dir_missing: bool,
+    recent_sql_files: Vec<std::path::PathBuf>,
     /// Remembered expanded databases per connection-profile id, restored when a connection's
     /// database list first loads.
     remembered_db_expansion: BTreeMap<String, Vec<String>>,
@@ -3589,6 +3618,7 @@ pub struct AppView {
 
 mod backup;
 mod changelog;
+mod cli;
 mod collection;
 mod connection_form;
 mod connection_string;
@@ -3626,6 +3656,7 @@ mod keymap;
 pub(crate) mod line_edit;
 mod list_ops;
 mod mcp;
+mod name_search;
 mod object_columns;
 mod objects;
 mod options;
@@ -3906,6 +3937,10 @@ impl AppView {
             // later, wins; the handler lets the keystroke fall through to the kit when no menu is
             // open (see `AppView::render_query_editor`).
             KeyBinding::new("tab", AcceptCompletion, Some(QUERY_EDITOR_INPUT_CONTEXT)),
+            // Tab inside the command-line prompt opens/accepts completions instead of indenting
+            // or moving focus; Shift+Tab cycles backwards through the candidate list.
+            KeyBinding::new("tab", CliTabCompletion, Some(CLI_INPUT_CONTEXT)),
+            KeyBinding::new("shift-tab", CliPrevCompletion, Some(CLI_INPUT_CONTEXT)),
         ]);
         // Every user command's keystrokes: built-in defaults, replaced by the settings' overrides,
         // and re-bound when the Options window applies a change.
@@ -4104,6 +4139,7 @@ impl AppView {
                 })
             },
             save_query_dialog: None,
+            open_query_dialog: None,
             query_name_input: None,
             export_connections_dialog: None,
             export_connections_window: None,
@@ -4131,6 +4167,9 @@ impl AppView {
             save_connection_combo: None,
             save_database_combo: None,
             save_schema_combo: None,
+            open_connection_combo: None,
+            open_database_combo: None,
+            open_query_combo: None,
             database_cache,
             save_query_focus_pending: false,
             query_focus: cx.focus_handle(),
@@ -4139,6 +4178,7 @@ impl AppView {
             grid_focus_pending: false,
             query_editors: Vec::new(),
             query_diagnostic_tasks: Vec::new(),
+            cli_inputs: std::collections::HashMap::new(),
             preview_editors: std::collections::HashMap::new(),
             preview_decorations: std::collections::HashMap::new(),
             completion_catalog: Arc::new(std::sync::RwLock::new(
@@ -4250,6 +4290,7 @@ impl AppView {
             single_click_open: settings.single_click_open,
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
+            query_row_limit: settings.query_row_limit,
             query_info_editors: std::collections::HashMap::new(),
             sequence_inputs: std::collections::HashMap::new(),
             batch_error_editors: std::collections::HashMap::new(),
@@ -4418,6 +4459,8 @@ impl AppView {
             options_max_statements: settings.max_statements_per_run.to_string(),
             options_max_statements_input: None,
             options_stop_on_error: settings.stop_on_error,
+            options_query_row_limit: settings.query_row_limit.to_string(),
+            options_query_row_limit_input: None,
             options_copy_menu: None,
             options_highlight: None,
             options_shortcuts: settings.shortcuts.clone(),
@@ -4473,6 +4516,7 @@ impl AppView {
                 .as_ref()
                 .is_some_and(|path| std::fs::read_dir(path).is_err()),
             queries_dir: settings.queries_dir.clone(),
+            recent_sql_files: settings.recent_sql_files.into_iter().take(10).collect(),
             remembered_db_expansion,
             info_loaded_for: None,
             info_refresh: false,
@@ -4873,6 +4917,7 @@ impl AppView {
             }
         }
         if let Err(error) = self.config.save_settings(&AppSettings {
+            recent_sql_files: self.recent_sql_files.clone(),
             theme: self.theme_setting,
             language: self.language,
             show_info_pane: self.info_open,
@@ -4910,14 +4955,14 @@ impl AppView {
             single_click_open: self.single_click_open,
             max_statements_per_run: self.max_statements_per_run,
             stop_on_error: self.stop_on_error,
+            query_row_limit: self.query_row_limit,
             window_geometry: if self.restore_session {
                 self.window_geometry
             } else {
                 None
             },
         }) {
-            // Preferences failing to persist is not worth a modal; note it in the log line only.
-            let _ = error;
+            eprintln!("Failed to save settings: {error}");
         }
     }
 
@@ -5002,7 +5047,7 @@ impl AppView {
 
     /// The SQL editor's font size in px, clamped to a usable range.
     pub(super) fn editor_font_size(&self) -> f32 {
-        self.editor_font_size.clamp(8, 48) as f32
+        self.editor_font_size.clamp(8.0, 48.0)
     }
 
     /// A panel's font family, or `None` for the system default.
@@ -5132,6 +5177,12 @@ impl AppView {
         for editor in self.open_sql_editors() {
             editor.update(cx, |editor, cx| editor.set_font(font.clone(), size, cx));
         }
+        let design_font = font.to_string();
+        for design in &self.designs {
+            design.update(cx, |design, cx| {
+                design.set_editor_font(design_font.clone(), size, cx)
+            });
+        }
     }
 
     /// Apply the 编辑器 settings (font, size, 显示行号, 自动换行) to every open SQL editor, so a
@@ -5166,6 +5217,12 @@ impl AppView {
         for editor in self.preview_editors.values() {
             editor.update(cx, |editor, cx| {
                 editor.set_display_options(font.clone(), size, false, word_wrap, window, cx)
+            });
+        }
+        let design_font = font.to_string();
+        for design in &self.designs {
+            design.update(cx, |design, cx| {
+                design.set_editor_font(design_font.clone(), size, cx)
             });
         }
     }
@@ -5653,6 +5710,9 @@ impl AppView {
                 input.update(cx, |input, cx| input.set_theme(theme, cx));
             }
         }
+        for input in self.cli_inputs.values() {
+            input.update(cx, |input, cx| input.set_theme(theme, cx));
+        }
         self.form_db_picker.set_theme(theme, cx);
         self.object_search_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
@@ -5744,6 +5804,9 @@ impl AppView {
             self.save_database_combo.as_ref(),
             self.save_schema_combo.as_ref(),
             Some(&self.workspace_combo),
+            self.open_connection_combo.as_ref(),
+            self.open_database_combo.as_ref(),
+            self.open_query_combo.as_ref(),
             self.language_combo.as_ref(),
             self.theme_combo.as_ref(),
             self.editor_font_combo.as_ref(),
@@ -6166,6 +6229,7 @@ impl Render for AppView {
         self.sync_db_option_combos(cx);
         self.sync_query_combos(cx);
         self.sync_save_dialog_combos(cx);
+        self.sync_open_query_combos(cx);
         self.sync_language_combo(cx);
         self.sync_theme_combo(cx);
         self.sync_editor_combos(cx);
@@ -6177,7 +6241,10 @@ impl Render for AppView {
         // one (a titlebar button) or the user opens 选项 → 关于.
         if !self.update_checked {
             self.update_checked = true;
-            self.check_for_updates(false, cx);
+            // Tests draw this view too; the network answer would reach them from another thread.
+            if !cfg!(test) {
+                self.check_for_updates(false, cx);
+            }
         }
         // Remember the main window so closing it can take the Backup/Restore window with it.
         if self.main_window_id.is_none() {
@@ -6297,22 +6364,29 @@ impl Render for AppView {
             }
         }
         if self.query_focus_pending {
-            // Focus the editor itself so the caret is there and typing goes in. The editor is built
-            // on its first render, so a just-opened tab gets it on the next frame.
-            let editor = self
-                .active_query
-                .and_then(|index| self.query_editors.get(index).cloned().flatten());
-            let focused = editor
-                .is_some_and(|editor| editor.update(cx, |editor, cx| editor.focus(window, cx)));
-            if focused || self.active_query.is_none() || self.query_focus_attempts >= 5 {
-                if !focused {
-                    window.focus(&self.query_focus, cx);
-                }
+            // A command-line tab focuses its inline prompt field instead of the SQL editor.
+            if let Some(input) = self.active_cli_input() {
+                input.update(cx, |input, cx| input.focus_state(window, cx));
                 self.query_focus_pending = false;
                 self.query_focus_attempts = 0;
             } else {
-                self.query_focus_attempts += 1;
-                cx.notify();
+                // Focus the editor itself so the caret is there and typing goes in. The editor is
+                // built on its first render, so a just-opened tab gets it on the next frame.
+                let editor = self
+                    .active_query
+                    .and_then(|index| self.query_editors.get(index).cloned().flatten());
+                let focused = editor
+                    .is_some_and(|editor| editor.update(cx, |editor, cx| editor.focus(window, cx)));
+                if focused || self.active_query.is_none() || self.query_focus_attempts >= 5 {
+                    if !focused {
+                        window.focus(&self.query_focus, cx);
+                    }
+                    self.query_focus_pending = false;
+                    self.query_focus_attempts = 0;
+                } else {
+                    self.query_focus_attempts += 1;
+                    cx.notify();
+                }
             }
         }
 

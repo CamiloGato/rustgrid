@@ -289,6 +289,8 @@ pub enum GroupEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SettingsFile {
     version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_sql_files: Vec<PathBuf>,
     #[serde(default)]
     theme: ThemeSetting,
     #[serde(default)]
@@ -308,7 +310,7 @@ struct SettingsFile {
     editor_font_family: String,
     /// The SQL editor font size in px.
     #[serde(default = "default_editor_font_size")]
-    editor_font_size: u32,
+    editor_font_size: f32,
     /// The navigation panel's (connection tree) font family; empty means the system default.
     #[serde(default)]
     nav_font_family: String,
@@ -406,6 +408,9 @@ struct SettingsFile {
     /// Stop a script at its first failing statement (off: run the rest and report each).
     #[serde(default)]
     stop_on_error: bool,
+    /// The most rows one query result set may return (0: no limit).
+    #[serde(default)]
+    query_row_limit: u32,
     /// The main window's last saved geometry, restored when `restore_session` is on; absent when
     /// never saved or startup restore is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,7 +425,7 @@ struct SettingsFile {
 }
 
 /// The default SQL editor font size, in px (VS Code's default `editor.fontSize`).
-pub const DEFAULT_EDITOR_FONT_SIZE: u32 = 14;
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
 
 /// The default font size of the navigation and main panels, in px (the app's own UI text size).
 pub const DEFAULT_NAV_FONT_SIZE: f32 = 12.5;
@@ -446,7 +451,7 @@ const LEGACY_RUN_SELECTED_DEFAULT: &str = "secondary-shift-r";
 /// command's keystrokes, so a migrated custom keystroke keeps it alongside.
 const LEGACY_RUN_SELECTED_ENTER: &str = "secondary-enter";
 
-fn default_editor_font_size() -> u32 {
+fn default_editor_font_size() -> f32 {
     DEFAULT_EDITOR_FONT_SIZE
 }
 
@@ -492,6 +497,7 @@ fn default_max_statements() -> u32 {
 
 #[derive(Debug, Clone)]
 pub struct AppSettings {
+    pub recent_sql_files: Vec<PathBuf>,
     pub theme: ThemeSetting,
     pub language: LanguageSetting,
     pub show_info_pane: bool,
@@ -501,7 +507,7 @@ pub struct AppSettings {
     /// The SQL editor font family; empty means the built-in default.
     pub editor_font_family: String,
     /// The SQL editor font size in px.
-    pub editor_font_size: u32,
+    pub editor_font_size: f32,
     /// The navigation panel's font family; empty means the system default.
     pub nav_font_family: String,
     /// The navigation panel's font size in px.
@@ -569,6 +575,10 @@ pub struct AppSettings {
     pub max_statements_per_run: u32,
     /// Stop a script at its first failing statement (off: run the rest and report each).
     pub stop_on_error: bool,
+    /// The most rows one query result set may return, applied to the query editor's runs (0: no
+    /// limit). The server is asked for that many rows where its dialect allows it, and anything
+    /// beyond the limit is dropped from the result.
+    pub query_row_limit: u32,
     /// The main window's last saved geometry, restored as part of 启动时恢复 (`restore_session`);
     /// `None` when never saved or startup restore is off.
     pub window_geometry: Option<WindowGeometry>,
@@ -577,6 +587,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            recent_sql_files: Vec::new(),
             theme: ThemeSetting::default(),
             language: LanguageSetting::default(),
             show_info_pane: false,
@@ -614,6 +625,7 @@ impl Default for AppSettings {
             single_click_open: false,
             max_statements_per_run: DEFAULT_MAX_STATEMENTS,
             stop_on_error: false,
+            query_row_limit: 0,
             window_geometry: None,
         }
     }
@@ -1275,6 +1287,7 @@ impl ConfigStore {
         let contents = fs::read_to_string(path)?;
         let file: SettingsFile = serde_json::from_str(&contents)?;
         Ok(AppSettings {
+            recent_sql_files: file.recent_sql_files,
             theme: file.theme,
             language: file.language,
             show_info_pane: file.show_info_pane,
@@ -1317,6 +1330,7 @@ impl ConfigStore {
             single_click_open: file.single_click_open,
             max_statements_per_run: file.max_statements_per_run,
             stop_on_error: file.stop_on_error,
+            query_row_limit: file.query_row_limit,
             window_geometry: file.window_geometry,
         })
     }
@@ -1325,6 +1339,7 @@ impl ConfigStore {
         fs::create_dir_all(&self.root)?;
         let file = SettingsFile {
             version: SETTINGS_VERSION,
+            recent_sql_files: settings.recent_sql_files.clone(),
             theme: settings.theme,
             language: settings.language,
             show_info_pane: settings.show_info_pane,
@@ -1362,6 +1377,7 @@ impl ConfigStore {
             single_click_open: settings.single_click_open,
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
+            query_row_limit: settings.query_row_limit,
             window_geometry: settings.window_geometry,
             run_shortcut: None,
             run_selected_shortcut: None,
@@ -1923,6 +1939,42 @@ mod tests {
             serde_json::from_str(r#"{ "version": 16, "single_click_open": true }"#)
                 .expect("parse v16");
         assert!(chosen.single_click_open);
+    }
+
+    #[test]
+    fn query_row_limit_defaults_to_zero_and_round_trips() {
+        // 0 means no limit; an older file without the field loads as unrestricted.
+        let older: SettingsFile = serde_json::from_str(r#"{ "version": 22 }"#).expect("parse v22");
+        assert_eq!(older.query_row_limit, 0);
+
+        let dir = temp_dir("query-row-limit");
+        let store = ConfigStore::with_root(&dir);
+        let settings = AppSettings {
+            query_row_limit: 500,
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).expect("save settings");
+        let loaded = store.load_settings().expect("load settings");
+        assert_eq!(loaded.query_row_limit, 500);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_sql_files_default_and_round_trip() {
+        let older: SettingsFile = serde_json::from_str(r#"{ "version": 23 }"#).unwrap();
+        assert!(older.recent_sql_files.is_empty());
+        let dir = temp_dir("recent-sql-files");
+        let store = ConfigStore::with_root(&dir);
+        let settings = AppSettings {
+            recent_sql_files: vec![PathBuf::from("first.sql"), PathBuf::from("second.sql")],
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(
+            store.load_settings().unwrap().recent_sql_files,
+            settings.recent_sql_files
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
