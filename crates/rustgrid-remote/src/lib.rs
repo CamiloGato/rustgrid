@@ -15,12 +15,13 @@ use std::time::Duration;
 
 use rustgrid_core::{Connection, ConnectionConfig, Driver, Result};
 
+pub use client::RemoteConnection;
 pub use rustgrid_tunnel::remote::BANNER_PREFIX;
 pub use rustgrid_tunnel::remote::run_askpass;
 pub use server::serve;
 
 /// Bumped when the frame format changes. Model changes are covered by the version in the banner.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 static BINARY_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -87,14 +88,12 @@ pub async fn connect_builtin(
     login: rustgrid_tunnel::remote::BuiltinLogin,
     verifier: std::sync::Arc<dyn rustgrid_tunnel::host_key::HostKeyVerifier>,
     programs: std::sync::Arc<dyn rustgrid_tunnel::remote::ProgramSource>,
-) -> Result<Box<dyn Connection>> {
+) -> Result<RemoteConnection> {
     let connector = link::BuiltinConnector {
         login,
         verifier,
         programs,
         timeout: Duration::from_secs(config.settings.connect_timeout.unwrap_or(30).max(1)),
     };
-    Ok(Box::new(
-        client::RemoteConnection::open(config, Box::new(connector)).await?,
-    ))
+    client::RemoteConnection::open(config, Box::new(connector)).await
 }

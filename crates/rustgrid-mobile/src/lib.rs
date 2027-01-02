@@ -158,8 +158,7 @@ impl Session {
         programs: Arc<dyn ServerPrograms>,
         progress: Arc<dyn InstallProgress>,
     ) -> Result<Arc<Self>, MobileError> {
-        let _ = progress;
-        let inner = session::Inner::connect(data_dir, ssh, profile, programs).await?;
+        let inner = session::Inner::connect(data_dir, ssh, profile, programs, progress).await?;
         Ok(Arc::new(Self { inner }))
     }
 

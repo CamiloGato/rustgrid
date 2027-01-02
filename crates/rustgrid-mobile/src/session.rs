@@ -150,7 +150,7 @@ pub async fn trust_host(
         .map_err(|e| verifier.error(e))
 }
 
-struct Programs(Arc<dyn ServerPrograms>);
+struct Programs(Arc<dyn ServerPrograms>, Arc<dyn crate::InstallProgress>);
 impl ProgramSource for Programs {
     fn program(&self, os: &str, arch: &str) -> std::io::Result<Option<Vec<u8>>> {
         if os != "Linux" {
@@ -163,10 +163,13 @@ impl ProgramSource for Programs {
         };
         Ok(self.0.linux_program(arch.to_owned()))
     }
+    fn uploaded(&self, sent: u64, total: u64) {
+        self.1.uploaded(sent, total);
+    }
 }
 
 pub struct Inner {
-    connection: Mutex<Option<Arc<dyn Connection>>>,
+    connection: Mutex<Option<Arc<rustgrid_remote::RemoteConnection>>>,
     verifier: Arc<Verifier>,
 }
 impl Inner {
@@ -175,6 +178,7 @@ impl Inner {
         ssh: SshHost,
         profile: DatabaseProfile,
         programs: Arc<dyn ServerPrograms>,
+        progress: Arc<dyn crate::InstallProgress>,
     ) -> Result<Self, MobileError> {
         let verifier = Arc::new(Verifier::new(data_dir, None));
         let config = ConnectionConfig {
@@ -200,16 +204,16 @@ impl Inner {
             &config,
             login,
             verifier.clone(),
-            Arc::new(Programs(programs)),
+            Arc::new(Programs(programs, progress)),
         )
         .await
         .map_err(|e| verifier.error(e))?;
         Ok(Self {
-            connection: Mutex::new(Some(Arc::from(connection))),
+            connection: Mutex::new(Some(Arc::new(connection))),
             verifier,
         })
     }
-    fn connection(&self) -> Result<Arc<dyn Connection>, MobileError> {
+    fn connection(&self) -> Result<Arc<rustgrid_remote::RemoteConnection>, MobileError> {
         self.connection
             .lock()
             .map_err(connection_error)?
@@ -277,19 +281,15 @@ impl Inner {
     ) -> Result<Vec<ResultTable>, MobileError> {
         Ok(self
             .connection()?
-            .execute_query_many(database, sql)
+            .execute_query_many_limited(database, sql, limit)
             .await
             .map_err(|error| self.verifier.error(error))?
             .into_iter()
-            .map(|mut result| {
-                let truncated = result.rows.len() > limit as usize;
-                result.rows.truncate(limit as usize);
-                ResultTable {
-                    columns: result.columns.into_iter().map(|c| c.name).collect(),
-                    rows: rows(result.rows),
-                    rows_affected: result.rows_affected,
-                    truncated,
-                }
+            .map(|(result, truncated)| ResultTable {
+                columns: result.columns.into_iter().map(|c| c.name).collect(),
+                rows: rows(result.rows),
+                rows_affected: result.rows_affected,
+                truncated,
             })
             .collect())
     }
@@ -571,8 +571,23 @@ mod live_test {
             read_only: false,
         };
         let programs: Arc<dyn ServerPrograms> = Arc::new(Programs(binary));
+        #[derive(Default)]
+        struct Progress(std::sync::Mutex<Vec<(u64, u64)>>);
+        impl crate::InstallProgress for Progress {
+            fn uploaded(&self, sent: u64, total: u64) {
+                self.0.lock().unwrap().push((sent, total));
+            }
+        }
+        let progress = Arc::new(Progress::default());
         assert!(matches!(
-            Inner::connect(data.clone(), ssh.clone(), profile.clone(), programs.clone()).await,
+            Inner::connect(
+                data.clone(),
+                ssh.clone(),
+                profile.clone(),
+                programs.clone(),
+                progress.clone()
+            )
+            .await,
             Err(MobileError::HostKeyUnknown { .. })
         ));
         assert!(!dir.join("known_hosts").exists());
@@ -584,10 +599,20 @@ mod live_test {
         trust_host(data.clone(), ssh.host.clone(), port, fingerprint)
             .await
             .unwrap();
-        let connection =
-            Inner::connect(data.clone(), ssh.clone(), profile.clone(), programs.clone())
-                .await
-                .unwrap();
+        let connection = Inner::connect(
+            data.clone(),
+            ssh.clone(),
+            profile.clone(),
+            programs.clone(),
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        let events = progress.0.lock().unwrap().clone();
+        assert!(!events.is_empty());
+        assert_eq!(events.last().unwrap().0, events.last().unwrap().1);
+        assert!(events.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(events.len() <= 100);
         connection
             .query(
                 None,
@@ -607,7 +632,9 @@ mod live_test {
         connection.disconnect().await;
         connection.disconnect().await;
         profile.read_only = true;
-        let readonly = Inner::connect(data, ssh, profile, programs).await.unwrap();
+        let readonly = Inner::connect(data, ssh, profile, programs, progress)
+            .await
+            .unwrap();
         assert!(
             readonly
                 .query(None, "INSERT INTO t VALUES ('forbidden')", 10)

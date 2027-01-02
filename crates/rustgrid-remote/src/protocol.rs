@@ -21,7 +21,7 @@ const HEADER: usize = 9;
 /// Batches a server may send ahead of the client's acknowledgements.
 pub(crate) const STREAM_WINDOW: usize = 4;
 
-/// Client: open the connection (`WireConfig`). Answered with the connection's `DriverId`.
+/// Client: open with `(WireConfig, maximum reply frame size)`. Answered with `DriverId`.
 pub(crate) const OPEN: u8 = 1;
 /// Client: call a method (`u8 name length | name | arguments`).
 pub(crate) const CALL: u8 = 2;

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ const OUTGOING_FRAMES: usize = 16;
 const BATCH_ROWS: usize = 256;
 const BATCH_BYTES: usize = 1024 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_GRACE: Duration = Duration::from_secs(1);
 
 /// A driver object that several requests address by handle.
 type Shared<T> = Arc<AsyncMutex<Box<T>>>;
@@ -36,6 +38,8 @@ struct State {
     sessions: Mutex<HashMap<u64, Shared<dyn ScriptSession>>>,
     watches: Mutex<HashMap<u64, Shared<dyn Watch>>>,
     outgoing: mpsc::Sender<Vec<u8>>,
+    /// The largest frame the client accepts.
+    max_frame: AtomicUsize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -74,6 +78,7 @@ where
         sessions: Mutex::default(),
         watches: Mutex::default(),
         outgoing,
+        max_frame: AtomicUsize::new(protocol::MAX_FRAME),
     });
 
     let result = loop {
@@ -88,9 +93,14 @@ where
         }
     };
 
-    for running in std::mem::take(&mut *lock(&state.running)).into_values() {
+    let interrupted = std::mem::take(&mut *lock(&state.running));
+    for running in interrupted.values() {
         running.window.close();
         running.abort.abort();
+    }
+    if !interrupted.is_empty() {
+        // The process exits after this; let the drivers tell the database to stop first.
+        tokio::time::sleep(CANCEL_GRACE).await;
     }
     lock(&state.sessions).clear();
     lock(&state.watches).clear();
@@ -146,11 +156,8 @@ impl State {
             self.call(id, &frame.payload, &window).await
         };
         let reply = result
-            .and_then(|payload| protocol::frame(id, protocol::OK, &payload, protocol::MAX_FRAME))
-            .or_else(|error| {
-                let payload = encode(&WireError::from(error))?;
-                protocol::frame(id, protocol::FAILED, &payload, protocol::MAX_FRAME)
-            });
+            .and_then(|payload| self.reply(id, protocol::OK, &payload))
+            .or_else(|error| self.reply(id, protocol::FAILED, &encode(&WireError::from(error))?));
         match reply {
             Ok(bytes) => drop(self.outgoing.send(bytes).await),
             Err(error) => tracing::error!(%error, "could not encode a reply"),
@@ -158,8 +165,24 @@ impl State {
         lock(&self.running).remove(&id);
     }
 
+    /// A frame the client accepts, or an error it can show without losing the link.
+    fn reply(&self, id: u64, kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
+        let limit = self.max_frame.load(Ordering::Relaxed);
+        protocol::frame(id, kind, payload, limit).map_err(|_| {
+            Error::Query(format!(
+                "the result is too large (limit {} MB); ask for fewer rows or columns",
+                limit >> 20
+            ))
+        })
+    }
+
     async fn open(&self, payload: &[u8]) -> Result<Vec<u8>> {
-        let config = ConnectionConfig::from(decode::<WireConfig>(payload)?);
+        let (config, max_frame): (WireConfig, usize) = decode(payload)?;
+        if !(256..=protocol::MAX_FRAME).contains(&max_frame) {
+            return Err(Error::Connection("invalid frame limit".into()));
+        }
+        self.max_frame.store(max_frame, Ordering::Relaxed);
+        let config = ConnectionConfig::from(config);
         let driver = self
             .registry
             .get(&config.driver)
@@ -262,7 +285,7 @@ impl State {
         let mut batch: Vec<String> = Vec::new();
         let mut bytes = 0;
         let send = |batch: &[String]| -> Result<()> {
-            let frame = protocol::frame(id, protocol::ROWS, &encode(batch)?, protocol::MAX_FRAME)?;
+            let frame = self.reply(id, protocol::ROWS, &encode(batch)?)?;
             // The driver calls back synchronously, so the wait has to block this worker.
             block_in_place(|| {
                 runtime.block_on(async {
@@ -370,6 +393,21 @@ async fn dispatch(connection: &dyn Connection, method: &str, args: &[u8]) -> Res
         "execute_query" => {
             let (database, sql): (Option<String>, String) = decode(args)?;
             encode(&connection.execute_query(database.as_deref(), &sql).await?)
+        }
+        "execute_query_many_limited" => {
+            let (database, sql, limit): (Option<String>, String, u32) = decode(args)?;
+            let results = connection
+                .execute_query_many(database.as_deref(), &sql)
+                .await?;
+            let results: Vec<_> = results
+                .into_iter()
+                .map(|mut result| {
+                    let truncated = result.rows.len() > limit as usize;
+                    result.rows.truncate(limit as usize);
+                    (result, truncated)
+                })
+                .collect();
+            encode(&results)
         }
         "execute_query_many" => {
             let (database, sql): (Option<String>, String) = decode(args)?;

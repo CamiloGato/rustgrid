@@ -247,7 +247,7 @@ impl Cache {
     }
 }
 
-pub(crate) struct RemoteConnection {
+pub struct RemoteConnection {
     driver: DriverId,
     config: WireConfig,
     connector: Box<dyn Connector>,
@@ -274,6 +274,17 @@ impl RemoteConnection {
             closed: AtomicBool::new(false),
             cache: Mutex::default(),
         })
+    }
+
+    /// Run a query with a per-result host-side row cap.
+    pub async fn execute_query_many_limited(
+        &self,
+        database: Option<&str>,
+        sql: &str,
+        limit: u32,
+    ) -> Result<Vec<(QueryResult, bool)>> {
+        self.call("execute_query_many_limited", &(database, sql, limit))
+            .await
     }
 
     fn live_link(&self) -> Option<Arc<Link>> {
@@ -370,7 +381,9 @@ async fn open_link(
         )));
     }
     let link = Link::start(transport);
-    let (_, driver) = link.ask(protocol::OPEN, &encode(config)?).await?;
+    let (_, driver) = link
+        .ask(protocol::OPEN, &encode(&(config, link.max_frame))?)
+        .await?;
     Ok((link, decode(&driver)?))
 }
 

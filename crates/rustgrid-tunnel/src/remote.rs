@@ -37,6 +37,8 @@ const STALL: Duration = Duration::from_secs(60);
 /// Supplies the server program for the host's reported platform.
 pub trait ProgramSource: Send + Sync {
     fn program(&self, os: &str, arch: &str) -> std::io::Result<Option<Vec<u8>>>;
+    /// Called as the server program is uploaded.
+    fn uploaded(&self, _sent: u64, _total: u64) {}
 }
 
 struct DirectoryPrograms(Vec<PathBuf>);
@@ -581,8 +583,17 @@ impl Startup {
         if answer.starts_with(MISSING) {
             return Err(Failure::Missing { os, arch });
         }
+        let total = bytes.len();
+        let mut sent = 0;
+        let mut last_percent = 0;
         for chunk in bytes.chunks(UPLOAD_CHUNK) {
             self.send(chunk).await?;
+            sent += chunk.len();
+            let percent = sent.saturating_mul(100) / total;
+            if percent > last_percent || sent == total {
+                programs.uploaded(sent as u64, total as u64);
+                last_percent = percent;
+            }
         }
         self.banner().await
     }

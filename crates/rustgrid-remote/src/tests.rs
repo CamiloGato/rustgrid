@@ -20,6 +20,7 @@ use crate::link::{Connector, Transport};
 struct Loopback {
     servers: Arc<Mutex<Vec<(AbortHandle, AbortHandle)>>>,
     banner: Option<String>,
+    max_frame: Option<usize>,
 }
 
 impl Loopback {
@@ -62,7 +63,7 @@ impl Connector for Loopback {
             writer: Box::new(writer),
             banner: self.banner.clone().unwrap_or(banner),
             last_error: Box::new(|| None),
-            max_frame: crate::protocol::MAX_FRAME,
+            max_frame: self.max_frame.unwrap_or(crate::protocol::MAX_FRAME),
         })
     }
 }
@@ -394,4 +395,49 @@ async fn opening_reports_the_original_error_kind() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("0.0.1"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_rows_and_keeps_link_after_oversized_replies() {
+    let database = Database::new();
+    let loopback = Loopback {
+        max_frame: Some(4096),
+        ..Default::default()
+    };
+    let remote = RemoteConnection::open(&database.config(), Box::new(loopback.clone()))
+        .await
+        .unwrap();
+    let results = remote
+        .execute_query_many_limited(None, "SELECT 1 UNION ALL SELECT 2; SELECT 3", 1)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0.rows.len(), 1);
+    assert!(results[0].1);
+    assert!(!results[1].1);
+    let error = remote
+        .execute_query(None, "SELECT hex(zeroblob(4096))")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("the result is too large"),
+        "{error}"
+    );
+    assert_eq!(run(&remote, "SELECT 1").await.rows.len(), 1);
+    run(&remote, "CREATE TABLE large_row(value TEXT)").await;
+    run(
+        &remote,
+        "INSERT INTO large_row VALUES (hex(zeroblob(4096)))",
+    )
+    .await;
+    let error = remote
+        .stream_table_rows("main", "large_row", &mut |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("the result is too large"),
+        "{error}"
+    );
+    assert_eq!(run(&remote, "SELECT 1").await.rows.len(), 1);
+    assert_eq!(loopback.opened(), 1);
 }
